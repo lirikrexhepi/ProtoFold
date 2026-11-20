@@ -34,9 +34,9 @@ def solve_simulated_annealing(
     best_coords = list(cur_coords)
     best_score = cur_score
 
-    steps_limit = max_steps or max(800, n * 200)
+    steps_limit = max_steps or max(1500, n * 350)
     t_start = max(2.5, n * 0.25)
-    t_end = 0.1
+    t_end = 0.03
     alpha = (t_end / t_start) ** (1.0 / max(1, steps_limit))
     temp = t_start
 
