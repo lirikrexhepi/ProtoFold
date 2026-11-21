@@ -87,7 +87,7 @@ def solve_genetic_algorithm(
     dim: int = 3,
     mode: str = "mj",
     time_budget: float = 60.0,
-    pop_size: int = 24,
+    pop_size: int = 44,
     generations: int = 70,
     seed: int = 42,
     pinned: Optional[Dict[int, Coord]] = None,
