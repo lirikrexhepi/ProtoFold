@@ -194,3 +194,96 @@ class FoldValueMLP:
         model.trained_samples = int(data["trained_samples"][0])
         return model
 
+
+def _quick_sa_2d(seq: str, mode: str, rng: random.Random, steps: int = 240) -> Tuple[List[Coord], float]:
+    n = len(seq)
+    cur = straight_chain(n)
+    cur_sc = fast_score(seq, cur, mode=mode)
+    best, best_sc = list(cur), cur_sc
+    for s in range(steps):
+        temp = max(0.05, 2.0 * (1.0 - s / steps))
+        cand, _ = propose_valid_move(cur, rng, dim=2)
+        if cand is None:
+            continue
+        sc = fast_score(seq, cand, mode=mode)
+        if sc <= cur_sc or rng.random() < math.exp(-(sc - cur_sc) / temp):
+            cur, cur_sc = cand, sc
+            if sc < best_sc:
+                best, best_sc = list(cand), sc
+    return best, best_sc
+
+
+def _quick_sa_3d(seq: str, mode: str, rng: random.Random, steps: int = 180) -> Tuple[List[Tuple[float, float]], float]:
+    from .offlattice import SequenceEnergyCache, fast_offlattice_score, propose_offlattice_move, random_valid_angles
+    cache = SequenceEnergyCache(seq, mode=mode)
+    cur = random_valid_angles(seq, rng, max_attempts=15)
+    cur_sc, cur_col = fast_offlattice_score(seq, cur, mode=mode, cache=cache)
+    best, best_sc = list(cur), cur_sc if cur_col == 0 else 1e6
+    for s in range(steps):
+        tr = 1.0 - s / steps
+        temp = max(0.08, 2.5 * tr)
+        cand, _ = propose_offlattice_move(seq, cur, rng, temp_ratio=tr)
+        sc, col = fast_offlattice_score(seq, cand, mode=mode, cache=cache)
+        if sc <= cur_sc or rng.random() < math.exp(-(sc - cur_sc) / temp):
+            cur, cur_sc = cand, sc
+            if col == 0 and sc < best_sc:
+                best, best_sc = list(cand), sc
+    return best, best_sc
+
+
+def train_default_heuristic(save_path: str, num_proteins: int = 80, seed: int = 42) -> Tuple[FoldValueMLP, float]:
+    """Generate diverse 2D lattice + 3D off-lattice solved trajectories and train the pure-NumPy MLP."""
+    from .offlattice import build_backbone, fast_offlattice_score
+
+    rng = random.Random(seed)
+    codes = sorted(VALID_CODES)
+    X_list: List[np.ndarray] = []
+    y_list: List[float] = []
+
+    for idx in range(num_proteins):
+        length = rng.randint(8, 20)
+        seq = "".join(rng.choice(codes) for _ in range(length))
+        if idx % 2 == 0:
+            # 2D lattice trajectory
+            best_coords, final_score = _quick_sa_2d(seq, mode="mj", rng=rng, steps=220)
+            for k in range(3, length, max(1, length // 5)):
+                prefix = best_coords[:k]
+                prefix_inter = fast_score(seq[:k], prefix, mode="mj")
+                remaining_gain = final_score - prefix_inter
+                feat = extract_partial_features(seq, prefix, prefix_inter, dim=2, step_scale=1.0)
+                X_list.append(feat)
+                y_list.append(remaining_gain)
+        else:
+            # 3D off-lattice trajectory
+            best_angles, final_score = _quick_sa_3d(seq, mode="mj", rng=rng, steps=160)
+            geom = build_backbone(seq, best_angles)
+            ca_list = [(float(p[0]), float(p[1]), float(p[2])) for p in geom.CA]
+            for k in range(3, length, max(1, length // 5)):
+                prefix_ang = best_angles[:k]
+                prefix_sc, _ = fast_offlattice_score(seq[:k], prefix_ang, mode="mj")
+                remaining_gain = final_score - prefix_sc
+                feat = extract_partial_features(seq, ca_list[:k], prefix_sc, dim=3, step_scale=3.80)
+                X_list.append(feat)
+                y_list.append(remaining_gain)
+
+    X = np.stack(X_list)
+    y = np.array(y_list, dtype=np.float32)
+    model = FoldValueMLP(seed=seed)
+    loss = model.fit(X, y, epochs=100, lr=0.008)
+    model.save(save_path)
+    return model, loss
+
+
+_MODEL_CACHE: Optional[FoldValueMLP] = None
+
+
+def get_trained_model(weights_path: Optional[str] = None) -> FoldValueMLP:
+    global _MODEL_CACHE
+    if _MODEL_CACHE is not None:
+        return _MODEL_CACHE
+    default_path = weights_path or os.path.join(os.path.dirname(__file__), "weights", "fold_mlp.npz")
+    if os.path.exists(default_path):
+        _MODEL_CACHE = FoldValueMLP.load(default_path)
+    else:
+        _MODEL_CACHE, _ = train_default_heuristic(default_path)
+    return _MODEL_CACHE
