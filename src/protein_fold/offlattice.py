@@ -266,3 +266,233 @@ def predict_sequence_priors(seq: str, mode: str = "mj") -> SequencePriors:
 
 # ---------------------------------------------------------------------------
 # Fast Pure-Python 3D Vector NeRF Kinematics
+# ---------------------------------------------------------------------------
+def _place_atom(
+    ax: float, ay: float, az: float,
+    bx: float, by: float, bz: float,
+    cx: float, cy: float, cz: float,
+    r: float,
+    cos_th: float,
+    sin_th: float,
+    cos_chi: float,
+    sin_chi: float,
+) -> FloatCoord:
+    """Place atom D from (A, B, C) with bond length r, angle theta=angle(B,C,D), dihedral chi=dih(A,B,C,D)."""
+    bcx = cx - bx
+    bcy = cy - by
+    bcz = cz - bz
+    bcl = math.sqrt(bcx * bcx + bcy * bcy + bcz * bcz)
+    if bcl < 1e-12:
+        bcx, bcy, bcz = 1.0, 0.0, 0.0
+    else:
+        inv = 1.0 / bcl
+        bcx *= inv
+        bcy *= inv
+        bcz *= inv
+
+    abx = bx - ax
+    aby = by - ay
+    abz = bz - az
+
+    nx = aby * bcz - abz * bcy
+    ny = abz * bcx - abx * bcz
+    nz = abx * bcy - aby * bcx
+    nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nl < 1e-12:
+        if abs(bcx) < 0.9:
+            nx, ny, nz = 0.0, -bcz, bcy
+        else:
+            nx, ny, nz = -bcz, 0.0, bcx
+        nl = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+    invn = 1.0 / nl
+    nx *= invn
+    ny *= invn
+    nz *= invn
+
+    mx = ny * bcz - nz * bcy
+    my = nz * bcx - nx * bcz
+    mz = nx * bcy - ny * bcx
+
+    s_bc = -r * cos_th
+    s_m = r * sin_th * cos_chi
+    s_n = r * sin_th * sin_chi
+    return (
+        cx + s_bc * bcx + s_m * mx + s_n * nx,
+        cy + s_bc * bcy + s_m * my + s_n * ny,
+        cz + s_bc * bcz + s_m * mz + s_n * nz,
+    )
+
+
+def _compute_cb_and_sc(
+    nx: float, ny: float, nz: float,
+    cax: float, cay: float, caz: float,
+    cx: float, cy: float, cz: float,
+    sc_scale: float,
+) -> Tuple[FloatCoord, FloatCoord]:
+    """Compute exact tetrahedral L-amino-acid C-beta and effective side-chain centroid (SC)."""
+    bx, by, bz = cax - nx, cay - ny, caz - nz
+    ccx, ccy, ccz = cx - cax, cy - cay, cz - caz
+    ax = by * ccz - bz * ccy
+    ay = bz * ccx - bx * ccz
+    az = bx * ccy - by * ccx
+
+    dx = -0.58273431 * ax + 0.56802827 * bx - 0.54067466 * ccx
+    dy = -0.58273431 * ay + 0.56802827 * by - 0.54067466 * ccy
+    dz = -0.58273431 * az + 0.56802827 * bz - 0.54067466 * ccz
+
+    cb = (cax + dx, cay + dy, caz + dz)
+    if sc_scale <= 0.0:
+        return (cax, cay, caz), (cax, cay, caz)
+    # Blend CB + extended SC (moderate factor so bulky side chains pack without over-protruding)
+    eff = 1.0 + 0.42 * (sc_scale - 1.0)
+    sc = (cax + dx * eff, cay + dy * eff, caz + dz * eff)
+    return cb, sc
+
+
+@dataclass
+class BackboneGeometry:
+    """Full heavy-atom polypeptide backbone + side-chain centroids in Angstroms."""
+    N: np.ndarray      # (N, 3)
+    CA: np.ndarray     # (N, 3)
+    C: np.ndarray      # (N, 3)
+    O: np.ndarray      # (N, 3)
+    CB: np.ndarray     # (N, 3)  (for Gly, equals CA)
+    SC: np.ndarray     # (N, 3)  effective side-chain centroid
+    H: np.ndarray      # (N, 3)  amide H (equals N for residue 0 and Proline)
+    has_H: np.ndarray  # (N,) bool
+    angles: List[AnglePair]
+
+    def centered_ca_list(self) -> List[FloatCoord]:
+        ca = self.CA
+        mean = ca.mean(axis=0)
+        shifted = ca - mean
+        return [(round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)) for p in shifted]
+
+    def to_frontend_backbone(
+        self,
+        seq: str,
+        ss: Optional[str] = None,
+        plddt: Optional[Sequence[float]] = None,
+    ) -> List[Dict[str, object]]:
+        """Serialize centered N, CA, C, O, CB, SC, H coordinates + secondary structure + angles + pLDDT."""
+        mean = self.CA.mean(axis=0)
+        out: List[Dict[str, object]] = []
+        for i in range(len(self.CA)):
+            def _pt(arr: np.ndarray) -> List[float]:
+                return [
+                    round(float(arr[i, 0] - mean[0]), 3),
+                    round(float(arr[i, 1] - mean[1]), 3),
+                    round(float(arr[i, 2] - mean[2]), 3),
+                ]
+            phi_deg = round(math.degrees(self.angles[i][0]), 1)
+            psi_deg = round(math.degrees(self.angles[i][1]), 1)
+            out.append({
+                "N": _pt(self.N),
+                "CA": _pt(self.CA),
+                "C": _pt(self.C),
+                "O": _pt(self.O),
+                "CB": _pt(self.CB),
+                "SC": _pt(self.SC),
+                "H": _pt(self.H) if bool(self.has_H[i]) else None,
+                "ss": ss[i] if ss and i < len(ss) else "C",
+                "phi": phi_deg,
+                "psi": psi_deg,
+                "plddt": round(float(plddt[i]), 1) if plddt and i < len(plddt) else 75.0,
+            })
+        return out
+
+
+def build_backbone(seq: str, angles: Sequence[AnglePair]) -> BackboneGeometry:
+    """Construct exact full-atom peptide backbone + side-chain centroids via NeRF."""
+    n = len(angles)
+    N_arr = np.empty((n, 3), dtype=np.float64)
+    CA_arr = np.empty((n, 3), dtype=np.float64)
+    C_arr = np.empty((n, 3), dtype=np.float64)
+    O_arr = np.empty((n, 3), dtype=np.float64)
+    CB_arr = np.empty((n, 3), dtype=np.float64)
+    SC_arr = np.empty((n, 3), dtype=np.float64)
+    H_arr = np.empty((n, 3), dtype=np.float64)
+    has_H = np.zeros(n, dtype=bool)
+
+    if n == 0:
+        return BackboneGeometry(N_arr, CA_arr, C_arr, O_arr, CB_arr, SC_arr, H_arr, has_H, list(angles))
+
+    c_prev = (
+        -BOND_N_CA - BOND_C_N * math.cos(math.pi - ANG_C_N_CA),
+        BOND_C_N * math.sin(math.pi - ANG_C_N_CA),
+        0.0,
+    )
+    n_cur = (-BOND_N_CA, 0.0, 0.0)
+    ca_cur = (0.0, 0.0, 0.0)
+
+    for i in range(n):
+        phi, psi = angles[i]
+        c_phi, s_phi = math.cos(phi), math.sin(phi)
+        c_psi, s_psi = math.cos(psi), math.sin(psi)
+
+        c_cur = _place_atom(
+            c_prev[0], c_prev[1], c_prev[2],
+            n_cur[0], n_cur[1], n_cur[2],
+            ca_cur[0], ca_cur[1], ca_cur[2],
+            BOND_CA_C, _COS_N_CA_C, _SIN_N_CA_C, c_phi, s_phi,
+        )
+        o_cur = _place_atom(
+            n_cur[0], n_cur[1], n_cur[2],
+            ca_cur[0], ca_cur[1], ca_cur[2],
+            c_cur[0], c_cur[1], c_cur[2],
+            BOND_C_O, _COS_CA_C_O, _SIN_CA_C_O, -c_psi, -s_psi,
+        )
+
+        code = seq[i] if i < len(seq) else "A"
+        sc_scale = SIDECHAIN_CENTROID_SCALE.get(code, 1.0)
+        cb_cur, sc_cur = _compute_cb_and_sc(
+            n_cur[0], n_cur[1], n_cur[2],
+            ca_cur[0], ca_cur[1], ca_cur[2],
+            c_cur[0], c_cur[1], c_cur[2],
+            sc_scale,
+        )
+
+        N_arr[i] = n_cur
+        CA_arr[i] = ca_cur
+        C_arr[i] = c_cur
+        O_arr[i] = o_cur
+        CB_arr[i] = cb_cur
+        SC_arr[i] = sc_cur
+
+        if i > 0 and code != "P":
+            ca_prev_x, ca_prev_y, ca_prev_z = CA_arr[i - 1, 0], CA_arr[i - 1, 1], CA_arr[i - 1, 2]
+            h_cur = _place_atom(
+                ca_prev_x, ca_prev_y, ca_prev_z,
+                c_prev[0], c_prev[1], c_prev[2],
+                n_cur[0], n_cur[1], n_cur[2],
+                BOND_N_H, _COS_C_N_H, _SIN_C_N_H, 1.0, 0.0,
+            )
+            H_arr[i] = h_cur
+            has_H[i] = True
+        else:
+            H_arr[i] = n_cur
+            has_H[i] = False
+
+        if i + 1 < n:
+            n_next = _place_atom(
+                n_cur[0], n_cur[1], n_cur[2],
+                ca_cur[0], ca_cur[1], ca_cur[2],
+                c_cur[0], c_cur[1], c_cur[2],
+                BOND_C_N, _COS_CA_C_N, _SIN_CA_C_N, c_psi, s_psi,
+            )
+            ca_next = _place_atom(
+                ca_cur[0], ca_cur[1], ca_cur[2],
+                c_cur[0], c_cur[1], c_cur[2],
+                n_next[0], n_next[1], n_next[2],
+                BOND_N_CA, _COS_C_N_CA, _SIN_C_N_CA, -1.0, 0.0,
+            )
+            c_prev = c_cur
+            n_cur = n_next
+            ca_cur = ca_next
+
+    return BackboneGeometry(N_arr, CA_arr, C_arr, O_arr, CB_arr, SC_arr, H_arr, has_H, list(angles))
+
+
+# ---------------------------------------------------------------------------
+# Incremental 1-residue step (for Branch & Bound / A* / Beam Search)
+# ---------------------------------------------------------------------------
