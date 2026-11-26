@@ -496,3 +496,179 @@ def build_backbone(seq: str, angles: Sequence[AnglePair]) -> BackboneGeometry:
 # ---------------------------------------------------------------------------
 # Incremental 1-residue step (for Branch & Bound / A* / Beam Search)
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class StepFrame:
+    c_prev: FloatCoord
+    n_cur: FloatCoord
+    ca_cur: FloatCoord
+    ca_prev: Optional[FloatCoord] = None
+
+
+@dataclass(frozen=True)
+class ResidueAtoms:
+    N: FloatCoord
+    CA: FloatCoord
+    C: FloatCoord
+    O: FloatCoord
+    CB: FloatCoord
+    SC: FloatCoord
+    H: Optional[FloatCoord]
+
+
+def initial_step_frame() -> StepFrame:
+    c_prev = (
+        -BOND_N_CA - BOND_C_N * math.cos(math.pi - ANG_C_N_CA),
+        BOND_C_N * math.sin(math.pi - ANG_C_N_CA),
+        0.0,
+    )
+    return StepFrame(c_prev=c_prev, n_cur=(-BOND_N_CA, 0.0, 0.0), ca_cur=(0.0, 0.0, 0.0), ca_prev=None)
+
+
+def advance_step_frame(
+    frame: StepFrame,
+    code: str,
+    phi: float,
+    psi: float,
+    is_first: bool,
+) -> Tuple[ResidueAtoms, StepFrame]:
+    """Advance polypeptide chain by 1 residue in O(1) time."""
+    c_phi, s_phi = math.cos(phi), math.sin(phi)
+    c_psi, s_psi = math.cos(psi), math.sin(psi)
+
+    cp = frame.c_prev
+    nc = frame.n_cur
+    cac = frame.ca_cur
+
+    c_cur = _place_atom(
+        cp[0], cp[1], cp[2],
+        nc[0], nc[1], nc[2],
+        cac[0], cac[1], cac[2],
+        BOND_CA_C, _COS_N_CA_C, _SIN_N_CA_C, c_phi, s_phi,
+    )
+    o_cur = _place_atom(
+        nc[0], nc[1], nc[2],
+        cac[0], cac[1], cac[2],
+        c_cur[0], c_cur[1], c_cur[2],
+        BOND_C_O, _COS_CA_C_O, _SIN_CA_C_O, -c_psi, -s_psi,
+    )
+    sc_scale = SIDECHAIN_CENTROID_SCALE.get(code, 1.0)
+    cb_cur, sc_cur = _compute_cb_and_sc(
+        nc[0], nc[1], nc[2],
+        cac[0], cac[1], cac[2],
+        c_cur[0], c_cur[1], c_cur[2],
+        sc_scale,
+    )
+
+    h_cur: Optional[FloatCoord] = None
+    if not is_first and code != "P" and frame.ca_prev is not None:
+        cap = frame.ca_prev
+        h_cur = _place_atom(
+            cap[0], cap[1], cap[2],
+            cp[0], cp[1], cp[2],
+            nc[0], nc[1], nc[2],
+            BOND_N_H, _COS_C_N_H, _SIN_C_N_H, 1.0, 0.0,
+        )
+
+    n_next = _place_atom(
+        nc[0], nc[1], nc[2],
+        cac[0], cac[1], cac[2],
+        c_cur[0], c_cur[1], c_cur[2],
+        BOND_C_N, _COS_CA_C_N, _SIN_CA_C_N, c_psi, s_psi,
+    )
+    ca_next = _place_atom(
+        cac[0], cac[1], cac[2],
+        c_cur[0], c_cur[1], c_cur[2],
+        n_next[0], n_next[1], n_next[2],
+        BOND_N_CA, _COS_C_N_CA, _SIN_C_N_CA, -1.0, 0.0,
+    )
+
+    res_atoms = ResidueAtoms(N=nc, CA=cac, C=c_cur, O=o_cur, CB=cb_cur, SC=sc_cur, H=h_cur)
+    next_frame = StepFrame(c_prev=c_cur, n_cur=n_next, ca_cur=ca_next, ca_prev=cac)
+    return res_atoms, next_frame
+
+
+def incremental_clash_and_energy(
+    seq: str,
+    placed: List[ResidueAtoms],
+    new_atom: ResidueAtoms,
+    idx: int,
+    phi: float,
+    psi: float,
+    mode: str = "mj",
+) -> Tuple[bool, float]:
+    """O(idx) clash check + incremental energy delta for placing residue idx."""
+    code_i = seq[idx]
+    r_i = SIDECHAIN_RADIUS[code_i]
+    q_i = AA_BY_CODE[code_i].charge
+    cax, cay, caz = new_atom.CA
+    cbx, cby, cbz = new_atom.CB
+    scx, scy, scz = new_atom.SC
+    nx, ny, nz = new_atom.N
+    ox, oy, oz = new_atom.O
+    hi = new_atom.H
+
+    delta = ramachandran_energy_one(code_i, phi, psi, mode=mode)
+
+    for j in range(idx - 1):
+        prev = placed[j]
+        sep = idx - j
+        code_j = seq[j]
+
+        dx = cax - prev.CA[0]
+        dy = cay - prev.CA[1]
+        dz = caz - prev.CA[2]
+        d2_ca = dx * dx + dy * dy + dz * dz
+        if d2_ca < 12.60:  # 3.55 A^2
+            return True, 1e6
+
+        if d2_ca > 144.0:
+            continue
+
+        dn_x, dn_y, dn_z = nx - prev.CA[0], ny - prev.CA[1], nz - prev.CA[2]
+        if dn_x * dn_x + dn_y * dn_y + dn_z * dn_z < 8.12:  # 2.85 A
+            return True, 1e6
+        do_x, do_y, do_z = ox - prev.CA[0], oy - prev.CA[1], oz - prev.CA[2]
+        if do_x * do_x + do_y * do_y + do_z * do_z < 7.56:  # 2.75 A
+            return True, 1e6
+        doo_x, doo_y, doo_z = ox - prev.O[0], oy - prev.O[1], oz - prev.O[2]
+        if doo_x * doo_x + doo_y * doo_y + doo_z * doo_z < 6.50:  # 2.55 A
+            return True, 1e6
+
+        cbdx = cbx - prev.CB[0]
+        cbdy = cby - prev.CB[1]
+        cbdz = cbz - prev.CB[2]
+        d2_cb = cbdx * cbdx + cbdy * cbdy + cbdz * cbdz
+        min_cb = 0.70 * (r_i + SIDECHAIN_RADIUS[code_j])
+        if d2_cb < min_cb * min_cb:
+            return True, 1e6
+
+        if sep >= 3:
+            scdx = scx - prev.SC[0]
+            scdy = scy - prev.SC[1]
+            scdz = scz - prev.SC[2]
+            d2_sc = scdx * scdx + scdy * scdy + scdz * scdz
+            if d2_sc < 72.25:  # < 8.5 A
+                d_sc = math.sqrt(d2_sc)
+                w = pair_interaction(code_i, code_j, mode=mode)
+                if w != 0.0:
+                    delta += _pair_distance_weight(d_sc, min_cb) * w * 0.90
+                if mode == "mj":
+                    q_j = AA_BY_CODE[code_j].charge
+                    if q_i != 0 and q_j != 0:
+                        delta += 2.6 * (q_i * q_j) * math.exp(-d_sc / 7.5) / max(3.2, d_sc)
+            if mode == "mj" and sep >= 4 and code_i == "C" and code_j == "C" and d2_cb < 36.0:
+                d_cb = math.sqrt(d2_cb)
+                delta += -3.2 * math.exp(-((d_cb - 4.05) / 0.75) ** 2)
+
+            if hi is not None:
+                eh1 = _hbond_energy_pair(prev.C, prev.O, new_atom.N, hi, sep=sep)
+                delta += eh1
+            if prev.H is not None:
+                eh2 = _hbond_energy_pair(new_atom.C, new_atom.O, prev.N, prev.H, sep=sep)
+                delta += eh2
+
+    return False, delta
+
+
+# ---------------------------------------------------------------------------
+# Smooth Biophysical Energy Terms & Shared Cache
