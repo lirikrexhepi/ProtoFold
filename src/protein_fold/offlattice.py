@@ -672,3 +672,324 @@ def incremental_clash_and_energy(
 
 # ---------------------------------------------------------------------------
 # Smooth Biophysical Energy Terms & Shared Cache
+# ---------------------------------------------------------------------------
+def _pair_distance_weight(d: float, r_min: float) -> float:
+    """Smooth switching function: 1.0 in [r_min, 6.1 A], cosine taper to 0 at 8.5 A."""
+    if d <= 6.1:
+        return 1.0
+    if d >= 8.5:
+        return 0.0
+    return 0.5 * (1.0 + math.cos(math.pi * (d - 6.1) / 2.4))
+
+
+def _hbond_base_strength(sep: int) -> float:
+    """Biophysical H-bond strength by sequence separation:
+    - sep >= 5: long-range beta-sheet / tertiary backbone H-bond (-1.85)
+    - sep == 4: canonical alpha-helix i -> i+4 H-bond (-1.60)
+    - sep == 3: 3_10 helix / beta-turn i -> i+3 H-bond (-1.15)
+    """
+    if sep >= 5:
+        return -1.85
+    if sep == 4:
+        return -1.60
+    return -1.15
+
+
+def _hbond_energy_pair(
+    c_pos: FloatCoord,
+    o_pos: FloatCoord,
+    n_pos: FloatCoord,
+    h_pos: FloatCoord,
+    sep: int = 4,
+) -> float:
+    """Geometric backbone hydrogen-bond energy between C=O and H-N."""
+    ohx = h_pos[0] - o_pos[0]
+    ohy = h_pos[1] - o_pos[1]
+    ohz = h_pos[2] - o_pos[2]
+    d2 = ohx * ohx + ohy * ohy + ohz * ohz
+    if d2 > 6.76 or d2 < 2.25:  # outside [1.50, 2.60] A
+        return 0.0
+    d = math.sqrt(d2)
+
+    dist_score = math.exp(-((d - 1.98) / 0.35) ** 2)
+
+    nhx = h_pos[0] - n_pos[0]
+    nhy = h_pos[1] - n_pos[1]
+    nhz = h_pos[2] - n_pos[2]
+    nhl = math.sqrt(nhx * nhx + nhy * nhy + nhz * nhz) or 1.0
+    cos_nho = -(nhx * ohx + nhy * ohy + nhz * ohz) / (nhl * d)
+    if cos_nho < 0.52:
+        return 0.0
+
+    cox = o_pos[0] - c_pos[0]
+    coy = o_pos[1] - c_pos[1]
+    coz = o_pos[2] - c_pos[2]
+    col = math.sqrt(cox * cox + coy * coy + coz * coz) or 1.0
+    cos_coh = (cox * ohx + coy * ohy + coz * ohz) / (col * d)
+    if cos_coh < 0.22:
+        return 0.0
+
+    ang_score = ((cos_nho - 0.52) / 0.48) * ((cos_coh - 0.22) / 0.78)
+    return _hbond_base_strength(sep) * dist_score * ang_score
+
+
+class SequenceEnergyCache:
+    """Precomputed sequence parameters for fast vectorized off-lattice biophysical scoring."""
+
+    def __init__(self, seq: str, mode: str = "mj") -> None:
+        self.seq = seq
+        self.mode = mode
+        self.n = len(seq)
+        n = self.n
+        self.priors = predict_sequence_priors(seq, mode=mode)
+        self.radii = np.array([SIDECHAIN_RADIUS[c] for c in seq], dtype=np.float64)
+        self.charges = np.array([AA_BY_CODE[c].charge for c in seq], dtype=np.float64)
+        self.is_cys = np.array([c == "C" for c in seq], dtype=bool)
+        self.is_ncap = np.array([c in _NCAP_CODES for c in seq], dtype=bool)
+
+        self.idx_i, self.idx_j = np.triu_indices(n, k=2)
+        self.sep = self.idx_j - self.idx_i
+        self.sep3_mask = self.sep >= 3
+        self.sep4_mask = self.sep >= 4
+        self.min_cb_pair = 0.70 * (self.radii[self.idx_i] + self.radii[self.idx_j])
+        self.min_cb_sq = self.min_cb_pair * self.min_cb_pair
+
+        pair_w = np.zeros(len(self.idx_i), dtype=np.float64)
+        q_prod = np.zeros(len(self.idx_i), dtype=np.float64)
+        cys_pair = np.zeros(len(self.idx_i), dtype=bool)
+        for k in range(len(self.idx_i)):
+            if self.sep[k] >= 3:
+                ii = int(self.idx_i[k])
+                jj = int(self.idx_j[k])
+                pair_w[k] = pair_interaction(seq[ii], seq[jj], mode=mode) * 0.90
+                if mode == "mj":
+                    q_prod[k] = self.charges[ii] * self.charges[jj]
+                    if self.sep[k] >= 4 and seq[ii] == "C" and seq[jj] == "C":
+                        cys_pair[k] = True
+        self.pair_w = pair_w
+        self.q_prod = q_prod
+        self.has_elec = mode == "mj" and bool(np.any(q_prod != 0.0))
+        self.cys_pair = cys_pair
+        self.has_cys_pairs = bool(np.any(cys_pair))
+
+        self.ideal_rg = 2.20 * (max(1, n) ** 0.38)
+        # Local coordination-number solvation weights (positive = wants burial, negative = wants exposure)
+        self.solv_w = np.array(
+            [
+                -0.22 if is_hydrophobic(c) else (0.14 if AA_BY_CODE[c].charge != 0 else 0.04)
+                for c in seq
+            ],
+            dtype=np.float64,
+        )
+        # Target coordination number scales softly with chain length
+        self.target_coord = min(6.2, 2.2 + 0.14 * n)
+
+        self.is_pro = np.array([c == "P" for c in seq], dtype=bool)
+        self.allow_left = np.array([c in ("G", "N", "D", "S", "H") for c in seq], dtype=bool)
+        self.non_pro_idx = np.nonzero(~self.is_pro)[0]
+        self.pro_idx = np.nonzero(self.is_pro)[0]
+        # Windowed context-aware SS propensities
+        self.helix_pref = self.priors.win_helix_pref
+        self.sheet_pref = self.priors.win_sheet_pref
+        self.turn_pref = self.priors.win_turn_pref
+
+
+# Precomputed vectorized Ramachandran basin constants
+_B_PHI = np.array([b[0] for b in _RAMA_INV_STD], dtype=np.float64)
+_B_PSI = np.array([b[1] for b in _RAMA_INV_STD], dtype=np.float64)
+_B_INV_SP = np.array([b[2] for b in _RAMA_INV_STD], dtype=np.float64)
+_B_INV_SS = np.array([b[3] for b in _RAMA_INV_STD], dtype=np.float64)
+_PRO_PHI = np.array([b[0] for b in PRO_BASINS_RAD], dtype=np.float64)
+_PRO_PSI = np.array([b[1] for b in PRO_BASINS_RAD], dtype=np.float64)
+
+
+def ramachandran_energy_one(code: str, phi: float, psi: float, mode: str = "mj") -> float:
+    """Smooth Ramachandran basin energy + residue secondary-structure propensity."""
+    if code == "P":
+        best_dist2 = 1e9
+        for b_phi, b_psi in PRO_BASINS_RAD:
+            dp = _ang_diff(phi, b_phi) / 0.30
+            ds = _ang_diff(psi, b_psi) / 0.55
+            d2 = dp * dp + ds * ds
+            if d2 < best_dist2:
+                best_dist2 = d2
+        penalty = max(0.0, best_dist2 - 1.5) * 0.45
+        if psi < -0.18:
+            penalty += 1.45
+        if mode == "hp":
+            return penalty
+        return penalty + _TURN_PREF["P"] * 0.45
+
+    best_idx = 0
+    best_dist2 = 1e9
+    allow_l = code in ("G", "N", "D", "S", "H")
+    for idx, (b_phi, b_psi, inv_sp, inv_ss) in enumerate(_RAMA_INV_STD):
+        if idx == 5 and not allow_l:
+            continue
+        dp = _ang_diff(phi, b_phi) * inv_sp
+        ds = _ang_diff(psi, b_psi) * inv_ss
+        d2 = dp * dp + ds * ds
+        if d2 < best_dist2:
+            best_dist2 = d2
+            best_idx = idx
+
+    penalty = max(0.0, best_dist2 - 1.6) * 0.40
+    if mode == "hp":
+        return penalty
+    if best_dist2 < 2.2:
+        if best_idx == 0:
+            return penalty + _HELIX_PREF.get(code, 0.0)
+        if best_idx in (1, 2):
+            return penalty + _SHEET_PREF.get(code, 0.0)
+        return penalty + _TURN_PREF.get(code, 0.0)
+    return penalty
+
+
+def vectorized_rama_energy(
+    phi_arr: np.ndarray,
+    psi_arr: np.ndarray,
+    c: SequenceEnergyCache,
+) -> Tuple[float, np.ndarray]:
+    """Fully vectorized windowed Ramachandran energy + per-residue minimum basin distance^2."""
+    n = c.n
+    total = 0.0
+    is_hp = c.mode == "hp"
+    min_d2 = np.zeros(n, dtype=np.float64)
+
+    if c.non_pro_idx.size > 0:
+        idx_np = c.non_pro_idx
+        p = phi_arr[idx_np][:, None]
+        s = psi_arr[idx_np][:, None]
+        dp = ((p - _B_PHI[None, :] + math.pi) % (2.0 * math.pi) - math.pi) * _B_INV_SP[None, :]
+        ds = ((s - _B_PSI[None, :] + math.pi) % (2.0 * math.pi) - math.pi) * _B_INV_SS[None, :]
+        d2 = dp * dp + ds * ds
+
+        disallow_l = ~c.allow_left[idx_np]
+        if np.any(disallow_l):
+            d2[disallow_l, 5] = 1e9
+
+        best_idx = np.argmin(d2, axis=1)
+        best_d2 = d2[np.arange(d2.shape[0]), best_idx]
+        min_d2[idx_np] = best_d2
+        pen = np.maximum(0.0, best_d2 - 1.6) * 0.40
+        total += float(pen.sum())
+
+        if not is_hp:
+            in_basin = best_d2 < 2.2
+            if np.any(in_basin):
+                hp_arr = c.helix_pref[idx_np]
+                sp_arr = c.sheet_pref[idx_np]
+                tp_arr = c.turn_pref[idx_np]
+                bi = best_idx
+                bonus = np.where(bi == 0, hp_arr, np.where((bi == 1) | (bi == 2), sp_arr, tp_arr))
+                total += float(bonus[in_basin].sum())
+
+    if c.pro_idx.size > 0:
+        idx_p = c.pro_idx
+        pp = phi_arr[idx_p][:, None]
+        ps = psi_arr[idx_p][:, None]
+        dp = ((pp - _PRO_PHI[None, :] + math.pi) % (2.0 * math.pi) - math.pi) / 0.30
+        ds = ((ps - _PRO_PSI[None, :] + math.pi) % (2.0 * math.pi) - math.pi) / 0.55
+        best_d2 = np.min(dp * dp + ds * ds, axis=1)
+        min_d2[idx_p] = best_d2
+        pen = np.maximum(0.0, best_d2 - 1.5) * 0.45
+        pen = pen + np.where(psi_arr[idx_p] < -0.18, 1.45, 0.0)
+        total += float(pen.sum())
+        if not is_hp:
+            total += float(idx_p.size) * (_TURN_PREF["P"] * 0.45)
+
+    return total, min_d2
+
+
+def _eval_hbonds_vectorized(
+    g: BackboneGeometry,
+    c: SequenceEnergyCache,
+    collect_pairs: bool = False,
+) -> Tuple[float, List[Tuple[int, int, float]]]:
+    """Fully vectorized cooperative DSSP backbone H-bond energy (alpha-helix, 3_10, & beta-sheet)."""
+    valid_h = np.nonzero(g.has_H)[0]
+    if valid_h.size == 0:
+        return 0.0, []
+
+    d_oh = g.H[None, valid_h, :] - g.O[:, None, :]  # (N, M, 3)
+    dist2_oh = np.einsum("ijk,ijk->ij", d_oh, d_oh)
+    co_idx, ch_sub = np.nonzero((dist2_oh < 6.76) & (dist2_oh > 2.25))
+    if co_idx.size == 0:
+        return 0.0, []
+
+    j_idx = valid_h[ch_sub]
+    sep = np.abs(co_idx - j_idx)
+    sep_ok = sep >= 3
+    if not np.any(sep_ok):
+        return 0.0, []
+
+    i_sel = co_idx[sep_ok]
+    j_sel = j_idx[sep_ok]
+    sep_sel = sep[sep_ok]
+
+    oh_vec = g.H[j_sel] - g.O[i_sel]
+    d_oh_val = np.sqrt(np.einsum("ij,ij->i", oh_vec, oh_vec))
+    nh_vec = g.H[j_sel] - g.N[j_sel]
+    nh_len = np.sqrt(np.einsum("ij,ij->i", nh_vec, nh_vec)) + 1e-12
+    cos_nho = -np.einsum("ij,ij->i", nh_vec, oh_vec) / (nh_len * d_oh_val)
+
+    co_vec = g.O[i_sel] - g.C[i_sel]
+    co_len = np.sqrt(np.einsum("ij,ij->i", co_vec, co_vec)) + 1e-12
+    cos_coh = np.einsum("ij,ij->i", co_vec, oh_vec) / (co_len * d_oh_val)
+
+    ok_ang = (cos_nho >= 0.52) & (cos_coh >= 0.22)
+    if not np.any(ok_ang):
+        return 0.0, []
+
+    i_ok = i_sel[ok_ang]
+    j_ok = j_sel[ok_ang]
+    sep_ok2 = sep_sel[ok_ang]
+    d_ok = d_oh_val[ok_ang]
+
+    dist_sc = np.exp(-((d_ok - 1.98) / 0.35) ** 2)
+    ang_sc = ((cos_nho[ok_ang] - 0.52) / 0.48) * ((cos_coh[ok_ang] - 0.22) / 0.78)
+    base_w = np.where(sep_ok2 >= 5, -1.85, np.where(sep_ok2 == 4, -1.60, -1.15))
+    eh_arr = base_w * dist_sc * ang_sc
+    total_hb = float(eh_arr.sum())
+
+    # Cooperative secondary-structure H-bond bonuses (Zimm-Bragg helix & paired beta-ladders)
+    strong_mask = eh_arr < -0.35
+    if np.any(strong_mask):
+        si = i_ok[strong_mask]
+        sj = j_ok[strong_mask]
+        # Track helix i->i+4 H-bonds and sheet |i-j|>=5 H-bonds
+        helix_set = set()
+        sheet_set = set()
+        for k in range(si.size):
+            a = int(si[k])
+            b = int(sj[k])
+            if b - a == 4:
+                helix_set.add(a)
+            elif abs(b - a) >= 5:
+                sheet_set.add((a, b))
+
+        # Consecutive helical H-bonds cooperate (macrodipole + nucleated propagation)
+        for a in helix_set:
+            if (a + 1) in helix_set:
+                total_hb -= 0.42
+            # Helix N-cap bonus when helix starts after a capping residue
+            if (a - 1) not in helix_set and a > 0 and c.is_ncap[a - 1]:
+                total_hb -= 0.35
+
+        # Paired beta-sheet H-bonds (antiparallel (a,b)+(b,a) or ladder (a±2,b∓2) / (a±2,b±2))
+        if sheet_set:
+            coop_sheet = 0
+            for a, b in sheet_set:
+                if (b, a) in sheet_set or (a + 2, b - 2) in sheet_set or (a + 2, b + 2) in sheet_set:
+                    coop_sheet += 1
+            total_hb -= 0.50 * coop_sheet
+
+    pairs_out: List[Tuple[int, int, float]] = []
+    if collect_pairs:
+        for k in range(i_ok.size):
+            eh_v = float(eh_arr[k])
+            if eh_v < -0.25:
+                pairs_out.append((int(i_ok[k]), int(j_ok[k]), eh_v))
+
+    return total_hb, pairs_out
+
