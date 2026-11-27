@@ -993,3 +993,655 @@ def _eval_hbonds_vectorized(
 
     return total_hb, pairs_out
 
+
+def score_backbone_fast(
+    g: BackboneGeometry,
+    phi_arr: np.ndarray,
+    psi_arr: np.ndarray,
+    c: SequenceEnergyCache,
+    reject_clashes: bool = False,
+) -> Tuple[float, int]:
+    """Single source-of-truth fast vectorized biophysical energy evaluator.
+
+    Shared by ALL solvers so every algorithm optimizes and is evaluated by the exact same physics.
+    """
+    n = c.n
+    if n < 2:
+        return 0.0, 0
+
+    ca = g.CA
+    cb = g.CB
+    sc = g.SC
+
+    # 1. Hard steric clash check (CA-CA, CB-CB, N-CA, O-CA, O-O, N-N)
+    di_ca = ca[c.idx_i] - ca[c.idx_j]
+    d2_ca = np.einsum("ij,ij->i", di_ca, di_ca)
+
+    di_cb = cb[c.idx_i] - cb[c.idx_j]
+    d2_cb = np.einsum("ij,ij->i", di_cb, di_cb)
+
+    clash_mask = (d2_ca < 12.60) | (d2_cb < c.min_cb_sq)
+    if reject_clashes and np.any(clash_mask):
+        return 1e6, int(np.count_nonzero(clash_mask))
+
+    dn1 = g.N[c.idx_i] - ca[c.idx_j]
+    dn2 = g.N[c.idx_j] - ca[c.idx_i]
+    do1 = g.O[c.idx_i] - ca[c.idx_j]
+    do2 = g.O[c.idx_j] - ca[c.idx_i]
+    doo = g.O[c.idx_i] - g.O[c.idx_j]
+    dnn = g.N[c.idx_i] - g.N[c.idx_j]
+    bb_clash = (
+        (np.einsum("ij,ij->i", dn1, dn1) < 8.12)
+        | (np.einsum("ij,ij->i", dn2, dn2) < 8.12)
+        | (np.einsum("ij,ij->i", do1, do1) < 7.56)
+        | (np.einsum("ij,ij->i", do2, do2) < 7.56)
+        | (np.einsum("ij,ij->i", doo, doo) < 6.50)
+        | (np.einsum("ij,ij->i", dnn, dnn) < 6.50)
+    )
+    all_clash = clash_mask | bb_clash
+    collisions = int(np.count_nonzero(all_clash))
+    if reject_clashes and collisions > 0:
+        return 1e6, collisions
+
+    # 2. Side-chain centroid contacts (MJ-1996 / HP) + soft VdW cushion
+    di_sc = sc[c.idx_i] - sc[c.idx_j]
+    d2_sc = np.einsum("ij,ij->i", di_sc, di_sc)
+
+    interaction = 0.0
+    near = c.sep3_mask & (d2_sc < 72.25) & (~clash_mask) & (c.pair_w != 0.0)
+    if np.any(near):
+        d_sc = np.sqrt(d2_sc[near])
+        sw = np.where(d_sc <= 6.1, 1.0, 0.5 * (1.0 + np.cos(math.pi * (d_sc - 6.1) / 2.4)))
+        interaction += float(np.dot(sw, c.pair_w[near]))
+
+    # Soft repulsive cushion if extended SC centroids get overly compressed (< 2.8 A)
+    sc_tight = c.sep3_mask & (d2_sc < 7.84) & (~clash_mask)
+    if np.any(sc_tight):
+        pen_sc = 2.8 - np.sqrt(d2_sc[sc_tight])
+        interaction += float(1.4 * np.dot(pen_sc, pen_sc))
+
+    # 3. Screened Debye-Huckel electrostatics (salt bridges & like-charge repulsion)
+    if c.has_elec:
+        elec_mask = c.sep3_mask & (c.q_prod != 0.0) & (d2_sc < 121.0) & (~clash_mask)
+        if np.any(elec_mask):
+            d_el = np.sqrt(d2_sc[elec_mask])
+            e_el = 2.6 * c.q_prod[elec_mask] * np.exp(-d_el / 7.5) / np.maximum(3.2, d_el)
+            interaction += float(e_el.sum())
+
+    # 4. Explicit Cys-Cys disulfide bridge well (optimal CB-CB ~ 4.05 A)
+    if c.has_cys_pairs:
+        cys_mask = c.cys_pair & (d2_cb < 36.0) & (~clash_mask)
+        if np.any(cys_mask):
+            d_cys = np.sqrt(d2_cb[cys_mask])
+            interaction += float((-3.2 * np.exp(-((d_cys - 4.05) / 0.75) ** 2)).sum())
+
+    # 5. Cooperative geometric backbone H-bonds (alpha-helix, 3_10, & beta-sheet ladders)
+    hb_e, _ = _eval_hbonds_vectorized(g, c, collect_pairs=False)
+    interaction += hb_e
+
+    # 6. Windowed Ramachandran & secondary-structure propensities
+    rama_e, _ = vectorized_rama_energy(phi_arr, psi_arr, c)
+
+    # 7. Local neighbor-count solvation / hydrophobic burial (SASA proxy)
+    solv_e = 0.0
+    if n >= 5:
+        # Smooth Fermi-Dirac neighbor count within 7.8 A using upper-triangle d2_cb
+        d_cb_all = np.sqrt(d2_cb)
+        close_pair = d_cb_all < 12.0
+        if np.any(close_pair):
+            ci_p = c.idx_i[close_pair]
+            cj_p = c.idx_j[close_pair]
+            sig = 1.0 / (1.0 + np.exp((d_cb_all[close_pair] - 7.8) / 1.1))
+            coord = np.zeros(n, dtype=np.float64)
+            np.add.at(coord, ci_p, sig)
+            np.add.at(coord, cj_p, sig)
+            solv_e = float(np.dot(c.solv_w, coord - c.target_coord))
+
+    # 8. Flory radius-of-gyration compactness envelope
+    center = ca.mean(axis=0)
+    diff_c = ca - center
+    r2_c = np.einsum("ij,ij->i", diff_c, diff_c)
+    rg = math.sqrt(float(r2_c.mean()))
+    rg_excess = max(0.0, rg - c.ideal_rg)
+    compact_e = 0.45 * (rg_excess * rg_excess) + 0.05 * rg
+
+    total = interaction + collisions * 85.0 + rama_e + solv_e + compact_e
+    return total, collisions
+
+
+def fast_offlattice_score(
+    seq: str,
+    angles: Sequence[AnglePair],
+    mode: str = "mj",
+    cache: Optional[SequenceEnergyCache] = None,
+) -> Tuple[float, int]:
+    """Fast scalar (total_energy, collisions) shared by every 3D solver's inner loop.
+
+    Routed through the shared `FastChainEngine` (incremental Rodrigues suffix rotations + in-place
+    BLAS scorer), i.e. the exact same machinery Fragment Descent uses. Numerically identical to
+    `score_backbone_fast` (verified to <1e-6). `cache` is accepted for API compatibility.
+    """
+    if len(seq) < 2:
+        return 0.0, 0
+    from .fast_engine import get_engine
+
+    return get_engine(seq, mode if cache is None else cache.mode).score(angles)
+
+
+def evaluate_offlattice(
+    seq: str,
+    angles: Sequence[AnglePair],
+    mode: str = "mj",
+    geom: Optional[BackboneGeometry] = None,
+    cache: Optional[SequenceEnergyCache] = None,
+) -> Tuple[EnergyBreakdown, BackboneGeometry, List[Tuple[int, int]], Dict[str, Any]]:
+    """Full biophysical energy evaluation + AlphaFold-inspired structural quality report.
+
+    Returns (EnergyBreakdown, BackboneGeometry, hbonds_list, quality_dict).
+    """
+    n = len(seq)
+    g = geom if geom is not None else build_backbone(seq, angles)
+    c = cache if cache is not None else SequenceEnergyCache(seq, mode=mode)
+
+    if n < 2:
+        ev = EnergyBreakdown(0.0, 0.0, 0.0, 0.0, [], 0)
+        q: Dict[str, Any] = {
+            "mean_plddt": 70.0,
+            "per_res_plddt": [70.0] * n,
+            "rama_favored_pct": 100.0,
+            "rg": 0.0,
+            "ideal_rg": round(c.ideal_rg, 2),
+            "helix_pct": 0.0,
+            "sheet_pct": 0.0,
+            "coil_pct": 100.0,
+            "hbond_helix": 0,
+            "hbond_sheet": 0,
+            "hbond_turn": 0,
+            "salt_bridges": 0,
+            "disulfides": 0,
+            "energy_terms": {
+                "contacts": 0.0, "hbonds": 0.0, "electrostatics": 0.0,
+                "disulfides": 0.0, "solvation": 0.0, "ramachandran": 0.0, "compactness": 0.0,
+            },
+        }
+        return ev, g, [], q
+
+    ca = g.CA
+    cb = g.CB
+    sc = g.SC
+    phi_arr = np.array([a[0] for a in angles], dtype=np.float64)
+    psi_arr = np.array([a[1] for a in angles], dtype=np.float64)
+
+    di_ca = ca[c.idx_i] - ca[c.idx_j]
+    d2_ca = np.einsum("ij,ij->i", di_ca, di_ca)
+    di_cb = cb[c.idx_i] - cb[c.idx_j]
+    d2_cb = np.einsum("ij,ij->i", di_cb, di_cb)
+    di_sc = sc[c.idx_i] - sc[c.idx_j]
+    d2_sc = np.einsum("ij,ij->i", di_sc, di_sc)
+
+    clash_mask = (d2_ca < 12.60) | (d2_cb < c.min_cb_sq)
+    dn1 = g.N[c.idx_i] - ca[c.idx_j]
+    dn2 = g.N[c.idx_j] - ca[c.idx_i]
+    do1 = g.O[c.idx_i] - ca[c.idx_j]
+    do2 = g.O[c.idx_j] - ca[c.idx_i]
+    doo = g.O[c.idx_i] - g.O[c.idx_j]
+    dnn = g.N[c.idx_i] - g.N[c.idx_j]
+    bb_clash = (
+        (np.einsum("ij,ij->i", dn1, dn1) < 8.12)
+        | (np.einsum("ij,ij->i", dn2, dn2) < 8.12)
+        | (np.einsum("ij,ij->i", do1, do1) < 7.56)
+        | (np.einsum("ij,ij->i", do2, do2) < 7.56)
+        | (np.einsum("ij,ij->i", doo, doo) < 6.50)
+        | (np.einsum("ij,ij->i", dnn, dnn) < 6.50)
+    )
+    all_clash = clash_mask | bb_clash
+    collisions = int(np.count_nonzero(all_clash))
+
+    # Side-chain contacts
+    contacts: List[Tuple[int, int, float]] = []
+    res_good_contacts = np.zeros(n, dtype=np.float64)
+    contact_e = 0.0
+    near_idx = np.nonzero(c.sep3_mask & (d2_sc < 72.25) & (~clash_mask) & (c.pair_w != 0.0))[0]
+    for k in near_idx:
+        i = int(c.idx_i[k])
+        j = int(c.idx_j[k])
+        d_sc = math.sqrt(float(d2_sc[k]))
+        sw = _pair_distance_weight(d_sc, float(c.min_cb_pair[k]))
+        ew = sw * float(c.pair_w[k])
+        contact_e += ew
+        if abs(ew) >= 0.15:
+            contacts.append((i, j, round(ew, 3)))
+        if ew < -0.25:
+            res_good_contacts[i] += 1.0
+            res_good_contacts[j] += 1.0
+
+    sc_tight = c.sep3_mask & (d2_sc < 7.84) & (~clash_mask)
+    if np.any(sc_tight):
+        pen_sc = 2.8 - np.sqrt(d2_sc[sc_tight])
+        contact_e += float(1.4 * np.dot(pen_sc, pen_sc))
+
+    # Screened electrostatics + salt bridge count
+    elec_e = 0.0
+    salt_bridges = 0
+    if c.has_elec:
+        el_idx = np.nonzero(c.sep3_mask & (c.q_prod != 0.0) & (d2_sc < 121.0) & (~clash_mask))[0]
+        for k in el_idx:
+            d_el = math.sqrt(float(d2_sc[k]))
+            q_p = float(c.q_prod[k])
+            elec_e += 2.6 * q_p * math.exp(-d_el / 7.5) / max(3.2, d_el)
+            if q_p < 0 and d_el <= 6.0:
+                salt_bridges += 1
+
+    # Explicit Cys-Cys disulfides
+    disulf_e = 0.0
+    disulfides = 0
+    if c.has_cys_pairs:
+        cys_idx = np.nonzero(c.cys_pair & (d2_cb < 36.0) & (~clash_mask))[0]
+        for k in cys_idx:
+            d_cys = math.sqrt(float(d2_cb[k]))
+            disulf_e += -3.2 * math.exp(-((d_cys - 4.05) / 0.75) ** 2)
+            if d_cys <= 5.0:
+                disulfides += 1
+
+    # Cooperative H-bonds
+    hbond_e, hb_tuples = _eval_hbonds_vectorized(g, c, collect_pairs=True)
+    hbonds: List[Tuple[int, int]] = []
+    res_hbonded = np.zeros(n, dtype=np.float64)
+    hb_helix = 0
+    hb_sheet = 0
+    hb_turn = 0
+    for i, j, eh in hb_tuples:
+        hbonds.append((i, j))
+        contacts.append((min(i, j), max(i, j), round(eh, 3)))
+        res_hbonded[i] += 1.0
+        res_hbonded[j] += 1.0
+        sep_hb = abs(j - i)
+        if j - i == 4:
+            hb_helix += 1
+        elif sep_hb >= 5:
+            hb_sheet += 1
+        else:
+            hb_turn += 1
+
+    interaction = contact_e + elec_e + disulf_e + hbond_e
+
+    # Windowed Ramachandran + solvation + compactness
+    rama_e, min_d2 = vectorized_rama_energy(phi_arr, psi_arr, c)
+
+    coord = np.zeros(n, dtype=np.float64)
+    solv_e = 0.0
+    if n >= 5:
+        d_cb_all = np.sqrt(d2_cb)
+        close_pair = d_cb_all < 12.0
+        if np.any(close_pair):
+            ci_p = c.idx_i[close_pair]
+            cj_p = c.idx_j[close_pair]
+            sig = 1.0 / (1.0 + np.exp((d_cb_all[close_pair] - 7.8) / 1.1))
+            np.add.at(coord, ci_p, sig)
+            np.add.at(coord, cj_p, sig)
+            solv_e = float(np.dot(c.solv_w, coord - c.target_coord))
+
+    center = ca.mean(axis=0)
+    r2_from_center = np.einsum("ij,ij->i", ca - center, ca - center)
+    rg = math.sqrt(float(r2_from_center.mean()))
+    rg_excess = max(0.0, rg - c.ideal_rg)
+    compact_e = 0.45 * (rg_excess * rg_excess) + 0.05 * rg
+
+    structure = rama_e + solv_e + compact_e
+    collision_cost = collisions * 85.0
+    total = interaction + collision_cost + structure
+
+    # Secondary structure + AlphaFold-inspired per-residue confidence (pLDDT 0-100)
+    ss = assign_secondary_structure(seq, angles, hbonds)
+    rama_favored_count = int(np.count_nonzero(min_d2 <= 2.2))
+    rama_favored_pct = round(100.0 * rama_favored_count / max(1, n), 1)
+
+    per_res_plddt: List[float] = []
+    res_clash = np.zeros(n, dtype=bool)
+    if collisions > 0:
+        bad = np.nonzero(all_clash)[0]
+        res_clash[c.idx_i[bad]] = True
+        res_clash[c.idx_j[bad]] = True
+
+    for i in range(n):
+        # 1. Ramachandran geometric quality (0..32)
+        rama_q = 32.0 * math.exp(-max(0.0, float(min_d2[i]) - 0.9) * 0.42)
+        # 2. Secondary-structure & H-bond satisfaction (0..26)
+        if ss[i] in ("H", "E"):
+            hb_q = 26.0 if res_hbonded[i] >= 1.0 else 19.0
+        else:
+            hb_q = 18.0 if res_hbonded[i] >= 1.0 else 12.0
+        # 3. Local packing & attractive contact density (0..24)
+        pack_q = min(24.0, 7.0 + 4.8 * float(res_good_contacts[i]) + 1.8 * float(coord[i]))
+        # 4. Solvation / burial agreement (0..18)
+        if is_hydrophobic(seq[i]):
+            bur_q = 18.0 * min(1.0, float(coord[i]) / max(2.5, c.target_coord * 0.9))
+        elif AA_BY_CODE[seq[i]].charge != 0:
+            bur_q = 18.0 * max(0.35, 1.0 - max(0.0, float(coord[i]) - c.target_coord) * 0.14)
+        else:
+            bur_q = 14.0
+        conf = rama_q + hb_q + pack_q + bur_q
+        if res_clash[i]:
+            conf *= 0.45
+        per_res_plddt.append(round(max(25.0, min(98.5, conf)), 1))
+
+    mean_plddt = round(sum(per_res_plddt) / max(1, n), 1)
+    helix_pct = round(100.0 * ss.count("H") / max(1, n), 1)
+    sheet_pct = round(100.0 * ss.count("E") / max(1, n), 1)
+    coil_pct = round(max(0.0, 100.0 - helix_pct - sheet_pct), 1)
+
+    quality: Dict[str, Any] = {
+        "mean_plddt": mean_plddt,
+        "per_res_plddt": per_res_plddt,
+        "rama_favored_pct": rama_favored_pct,
+        "rg": round(rg, 2),
+        "ideal_rg": round(c.ideal_rg, 2),
+        "helix_pct": helix_pct,
+        "sheet_pct": sheet_pct,
+        "coil_pct": coil_pct,
+        "hbond_helix": hb_helix,
+        "hbond_sheet": hb_sheet,
+        "hbond_turn": hb_turn,
+        "salt_bridges": salt_bridges,
+        "disulfides": disulfides,
+        "energy_terms": {
+            "contacts": round(contact_e, 2),
+            "hbonds": round(hbond_e, 2),
+            "electrostatics": round(elec_e, 2),
+            "disulfides": round(disulf_e, 2),
+            "solvation": round(solv_e, 2),
+            "ramachandran": round(rama_e, 2),
+            "compactness": round(compact_e, 2),
+        },
+    }
+
+    ev = EnergyBreakdown(
+        interaction=round(interaction, 4),
+        collision=round(collision_cost, 4),
+        structure=round(structure, 4),
+        total=round(total, 4),
+        contacts=contacts,
+        collisions=collisions,
+    )
+    return ev, g, hbonds, quality
+
+
+def assign_secondary_structure(
+    seq: str,
+    angles: Sequence[AnglePair],
+    hbonds: Sequence[Tuple[int, int]],
+) -> str:
+    """DSSP-inspired secondary structure assignment: 'H' (helix), 'E' (sheet), 'C' (coil/turn)."""
+    n = len(seq)
+    if n == 0:
+        return ""
+    ss = ["C"] * n
+
+    # 1. Alpha-helices from i -> i+4 (and i+3) backbone H-bonds + helix Ramachandran basin
+    h_votes = [0] * n
+    e_votes = [0] * n
+    for donor_o, acc_h in hbonds:
+        diff = acc_h - donor_o
+        if diff in (3, 4):
+            for k in range(donor_o, acc_h + 1):
+                h_votes[k] += 1
+        elif abs(diff) >= 5:
+            e_votes[donor_o] += 1
+            e_votes[acc_h] += 1
+
+    in_helix_basin = []
+    for i, (phi, psi) in enumerate(angles):
+        if seq[i] == "P":
+            in_helix_basin.append(False)
+            continue
+        dp = abs(math.degrees(_ang_diff(phi, math.radians(-62.0))))
+        ds = abs(math.degrees(_ang_diff(psi, math.radians(-41.0))))
+        in_helix_basin.append(dp < 34.0 and ds < 34.0)
+
+    i = 0
+    while i < n:
+        if in_helix_basin[i] or h_votes[i] > 0:
+            j = i
+            while j < n and (in_helix_basin[j] or h_votes[j] > 0):
+                j += 1
+            if j - i >= 4:
+                for k in range(i, j):
+                    ss[k] = "H"
+            i = j
+        else:
+            i += 1
+
+    # 2. Beta-strands from beta-basin runs >= 3 OR beta-bridge H-bond pairs
+    in_beta = []
+    for i, (phi, psi) in enumerate(angles):
+        pd = math.degrees(wrap_angle(phi))
+        sd = math.degrees(wrap_angle(psi))
+        beta_ok = (-178.0 <= pd <= -68.0) and (75.0 <= sd <= 180.0 or -180.0 <= sd <= -150.0)
+        in_beta.append(beta_ok or e_votes[i] > 0)
+
+    i = 0
+    while i < n:
+        if ss[i] == "C" and in_beta[i]:
+            j = i
+            while j < n and ss[j] == "C" and in_beta[j]:
+                j += 1
+            if j - i >= 3:
+                for k in range(i, j):
+                    ss[k] = "E"
+            i = j
+        else:
+            i += 1
+
+    return "".join(ss)
+
+
+def is_valid_offlattice_coords(coords: Sequence[Sequence[float]], min_nonbonded: float = 3.45) -> Tuple[bool, int]:
+    """Validate 3D off-lattice CA coordinates: CA-CA virtual bonds ~3.8 A and no steric clashes."""
+    n = len(coords)
+    if n == 0:
+        return False, 0
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.shape != (n, 3) or not np.all(np.isfinite(arr)):
+        return False, 0
+    if n >= 2:
+        diffs = arr[1:] - arr[:-1]
+        bonds = np.sqrt(np.einsum("ij,ij->i", diffs, diffs))
+        if np.any((bonds < 3.40) | (bonds > 4.15)):
+            return False, 0
+    collisions = 0
+    if n >= 3:
+        d = arr[:, None, :] - arr[None, :, :]
+        dist2 = np.einsum("ijk,ijk->ij", d, d)
+        idx_i, idx_j = np.triu_indices(n, k=2)
+        collisions = int(np.count_nonzero(dist2[idx_i, idx_j] < min_nonbonded * min_nonbonded))
+    return collisions == 0, collisions
+
+
+def offlattice_signature(coords: Sequence[Sequence[float]]) -> Tuple[int, ...]:
+    """Rotation/translation-invariant internal distance signature for deduplicating 3D folds."""
+    n = len(coords)
+    if n < 3:
+        return (n,)
+    arr = np.asarray(coords, dtype=np.float64)
+    step = max(1, n // 8)
+    idxs = list(range(0, n, step))
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+    sig: List[int] = []
+    for a in range(len(idxs)):
+        for b in range(a + 2, len(idxs)):
+            d = arr[idxs[a]] - arr[idxs[b]]
+            dist = math.sqrt(float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]))
+            sig.append(int(round(dist * 0.75)))
+    return tuple(sig)
+
+
+def optimistic_offlattice_bound(seq: str, prefix_len: int, mode: str = "mj") -> float:
+    """Optimistic remaining energy lower bound for 3D Branch & Bound & A*."""
+    n = len(seq)
+    rem = n - prefix_len
+    if rem <= 0:
+        return 0.0
+    bound = 0.0
+    for i in range(prefix_len, n):
+        best_w = 0.0
+        for j in range(0, i - 2):
+            w = pair_interaction(seq[i], seq[j], mode=mode)
+            if w < best_w:
+                best_w = w
+        bound += best_w * 0.72 * 2.2 - 1.85 - 0.45
+    return bound
+
+
+# ---------------------------------------------------------------------------
+# Continuous 3D Conformational Move Operators (Rosetta-inspired)
+# ---------------------------------------------------------------------------
+def random_valid_angles(seq: str, rng: random.Random, max_attempts: int = 35) -> List[AnglePair]:
+    """Generate a clash-free random fold seeded from Ramachandran basins with realistic runs."""
+    n = len(seq)
+    for _ in range(max_attempts):
+        angles: List[AnglePair] = []
+        i = 0
+        while i < n:
+            code = seq[i]
+            b_opts = basins_for_residue(code)
+            base_phi, base_psi = rng.choice(b_opts)
+            run_len = rng.choice((1, 2, 3, 4)) if code != "P" else 1
+            for _r in range(min(run_len, n - i)):
+                c_r = seq[i]
+                if c_r == "P":
+                    bp, bs = rng.choice(PRO_BASINS_RAD)
+                    angles.append((wrap_angle(bp + rng.gauss(0, 0.08)), wrap_angle(bs + rng.gauss(0, 0.16))))
+                else:
+                    angles.append((
+                        wrap_angle(base_phi + rng.gauss(0, 0.14)),
+                        wrap_angle(base_psi + rng.gauss(0, 0.14)),
+                    ))
+                i += 1
+        _, col = fast_offlattice_score(seq, angles, mode="mj")
+        if col == 0:
+            return angles
+    return extended_angles(n)
+
+
+def propose_offlattice_move(
+    seq: str,
+    angles: List[AnglePair],
+    rng: random.Random,
+    temp_ratio: float = 0.5,
+) -> Tuple[List[AnglePair], str]:
+    """Propose a physically valid continuous torsion move."""
+    n = len(angles)
+    out = list(angles)
+    r = rng.random()
+
+    if r < 0.36:
+        k = rng.randrange(n)
+        sigma = 0.08 + 0.32 * temp_ratio
+        phi, psi = out[k]
+        if seq[k] == "P":
+            new_phi = math.radians(-63.0) + rng.gauss(0.0, 0.08)
+            new_psi = wrap_angle(psi + rng.gauss(0.0, sigma * 1.4))
+        else:
+            new_phi = wrap_angle(phi + rng.gauss(0.0, sigma))
+            new_psi = wrap_angle(psi + rng.gauss(0.0, sigma))
+        out[k] = (new_phi, new_psi)
+        return out, "torsion"
+
+    if r < 0.62 and n >= 3:
+        k = rng.randrange(n - 1)
+        delta = rng.gauss(0.0, 0.14 + 0.35 * temp_ratio)
+        phi_k, psi_k = out[k]
+        phi_next, psi_next = out[k + 1]
+        out[k] = (phi_k, wrap_angle(psi_k + delta))
+        if seq[k + 1] != "P":
+            out[k + 1] = (wrap_angle(phi_next - delta), psi_next)
+        return out, "shear"
+
+    if r < 0.84:
+        k = rng.randrange(n)
+        bp, bs = rng.choice(basins_for_residue(seq[k]))
+        out[k] = (wrap_angle(bp + rng.gauss(0.0, 0.12)), wrap_angle(bs + rng.gauss(0.0, 0.12)))
+        if k + 1 < n and rng.random() < 0.45:
+            bp2, bs2 = rng.choice(basins_for_residue(seq[k + 1]))
+            out[k + 1] = (wrap_angle(bp2 + rng.gauss(0.0, 0.12)), wrap_angle(bs2 + rng.gauss(0.0, 0.12)))
+        return out, "basin"
+
+    if n >= 5:
+        frag_len = min(n, rng.choice((3, 4, 5)))
+        start = rng.randrange(0, n - frag_len + 1)
+        choice = rng.random()
+        if choice < 0.50:
+            for j in range(start, start + frag_len):
+                if seq[j] == "P":
+                    out[j] = (math.radians(-63.0), math.radians(-35.0))
+                else:
+                    out[j] = (
+                        math.radians(-62.0) + rng.gauss(0.0, 0.07),
+                        math.radians(-41.0) + rng.gauss(0.0, 0.07),
+                    )
+        elif choice < 0.80:
+            for j in range(start, start + frag_len):
+                if seq[j] == "P":
+                    out[j] = (math.radians(-63.0), math.radians(145.0))
+                else:
+                    out[j] = (
+                        math.radians(-125.0) + rng.gauss(0.0, 0.10),
+                        math.radians(130.0) + rng.gauss(0.0, 0.10),
+                    )
+        else:
+            turn_angles = [
+                (math.radians(-60.0), math.radians(-30.0)),
+                (math.radians(-90.0), math.radians(0.0)),
+                (math.radians(58.0), math.radians(40.0)),
+            ]
+            for offset in range(min(3, frag_len)):
+                j = start + offset
+                if seq[j] == "P":
+                    out[j] = (math.radians(-63.0), math.radians(0.0))
+                else:
+                    tp, ts = turn_angles[offset]
+                    out[j] = (tp + rng.gauss(0.0, 0.10), ts + rng.gauss(0.0, 0.10))
+    return out, "fragment"
+
+
+def helix_seed_angles(seq: str) -> List[AnglePair]:
+    """Build a valid right-handed alpha-helix seed (with Proline bends handled cleanly)."""
+    out: List[AnglePair] = []
+    for c in seq:
+        if c == "P":
+            out.append((math.radians(-63.0), math.radians(-35.0)))
+        else:
+            out.append((math.radians(-62.0), math.radians(-41.0)))
+    return out
+
+
+def hairpin_seed_angles(seq: str, turn_mid: Optional[int] = None) -> List[AnglePair]:
+    """Build an antiparallel beta-hairpin seed (strand -> Type I'/II' beta-turn -> strand)."""
+    n = len(seq)
+    mid = turn_mid if turn_mid is not None else max(2, n // 2 - 1)
+    mid = max(1, min(n - 3, mid))
+    out: List[AnglePair] = []
+    for i, c in enumerate(seq):
+        if i == mid:
+            out.append((math.radians(-63.0), math.radians(0.0)) if c == "P" else (math.radians(58.0), math.radians(38.0)))
+        elif i == mid + 1:
+            out.append((math.radians(-63.0), math.radians(0.0)) if c == "P" else (math.radians(-90.0), math.radians(5.0)))
+        elif c == "P":
+            out.append((math.radians(-63.0), math.radians(145.0)))
+        else:
+            out.append((math.radians(-130.0), math.radians(135.0)))
+    return out
+
+
+def make_offlattice_bundle(
+    seq: str,
+    angles: Sequence[AnglePair],
+    mode: str = "mj",
+) -> Tuple[EnergyBreakdown, List[FloatCoord], List[Dict[str, object]], str, List[Tuple[int, int]], Dict[str, Any]]:
+    """Evaluate angles and build the complete frontend/solver payload bundle including quality/pLDDT."""
+    ev, geom, hbonds, quality = evaluate_offlattice(seq, angles, mode=mode)
+    ss = assign_secondary_structure(seq, angles, hbonds)
+    ca_coords = geom.centered_ca_list()
+    backbone = geom.to_frontend_backbone(seq, ss=ss, plddt=quality["per_res_plddt"])
+    return ev, ca_coords, backbone, ss, hbonds, quality

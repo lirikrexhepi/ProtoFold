@@ -40,6 +40,11 @@ def is_valid_chain(
     if not coords:
         return False, 0
 
+    # Dispatch off-lattice 3D continuous coordinates (float Angstroms) automatically
+    if dim == 3 and any(isinstance(v, float) for p in coords for v in p):
+        from .offlattice import is_valid_offlattice_coords
+        return is_valid_offlattice_coords(coords)
+
     seen: Set[Coord] = set()
     collisions = 0
     for i, c in enumerate(coords):
