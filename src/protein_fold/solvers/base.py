@@ -75,7 +75,11 @@ class SolverResult:
     snapshots: List[List[AnyCoord]] = field(default_factory=list)  # keyframes for live animation
     notes: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
-    geometry: str = "lattice_2d"
+    geometry: str = "lattice_2d"  # "lattice_2d" or "offlattice_3d"
+    backbone: Optional[List[Dict[str, Any]]] = None
+    secondary_structure: str = ""
+    hbonds: List[Tuple[int, int]] = field(default_factory=list)
+    quality: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -103,11 +107,17 @@ class SolverResult:
             "convergence": [[round(t, 4), round(e, 4)] for (t, e) in self.convergence],
             "snapshots": [[list(c) for c in snap] for snap in self.snapshots],
             "notes": self.notes,
+            "secondary_structure": self.secondary_structure,
+            "hbonds": [[int(a), int(b)] for (a, b) in self.hbonds],
             "extra": {
                 k: v for k, v in self.extra.items()
                 if k not in ("beam_candidates", "final_population", "best_angles", "beam_angles", "final_population_angles")
             },
         }
+        if self.backbone is not None:
+            out["backbone"] = self.backbone
+        if self.quality is not None:
+            out["quality"] = self.quality
         return out
 
 
