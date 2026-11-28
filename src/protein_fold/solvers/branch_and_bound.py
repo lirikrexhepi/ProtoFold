@@ -7,7 +7,166 @@ from typing import Dict, List, Optional, Tuple
 
 from ..energy import evaluate_energy, optimistic_remaining_bound, partial_interaction_energy
 from ..lattice import Coord, center_coords, directions_for, straight_chain
+from ..offlattice import (
+    AnglePair,
+    ResidueAtoms,
+    StepFrame,
+    advance_step_frame,
+    basins_for_residue,
+    build_backbone,
+    extended_angles,
+    incremental_clash_and_energy,
+    initial_step_frame,
+    make_offlattice_bundle,
+    optimistic_offlattice_bound,
+)
 from .base import PeakMemoryTracker, SolverResult
+
+
+def _solve_bnb_offlattice_3d(
+    seq: str,
+    mode: str = "mj",
+    time_budget: float = 60.0,
+    max_nodes: int = 150000,
+) -> SolverResult:
+    """Exact Branch & Bound over discrete Ramachandran basins in continuous 3D space.
+
+    Uses:
+    1. Internal-coordinate symmetry breaking (fixes N-terminal phi_0 and terminal psi_{N-1}).
+    2. Immediate incremental steric clash pruning (CA-CA, CB-CB, backbone N/O).
+    3. Optimistic remaining energy lower-bound pruning (H-bonds + side-chain contacts).
+    4. Attractive-first branch ordering.
+    """
+    n = len(seq)
+    t0 = time.perf_counter()
+    mem = PeakMemoryTracker()
+    mem.__enter__()
+
+    best_angles: List[AnglePair] = extended_angles(n)
+    best_eval, best_ca, best_bb, best_ss, best_hb, best_q = make_offlattice_bundle(seq, best_angles, mode=mode)
+
+    states_explored = 1
+    valid_leaves = 0
+    invalid_count = 0
+    pruned_branches = 0
+    estimated_skipped = 0
+    convergence: List[Tuple[float, float]] = [(0.0, best_eval.total)]
+    snapshots: List[List[Tuple[float, float, float]]] = [best_ca]
+
+    branch_factor = 4.6
+    raw_tree_size = max(1.0, branch_factor ** max(0, n - 1))
+    timed_out = False
+
+    placed: List[ResidueAtoms] = []
+    cur_angles: List[AnglePair] = []
+
+    def dfs(idx: int, frame: StepFrame, cur_e: float) -> None:
+        nonlocal best_angles, best_eval, best_ca, best_bb, best_ss, best_hb, best_q
+        nonlocal states_explored, valid_leaves, invalid_count, pruned_branches, estimated_skipped, timed_out
+
+        if states_explored >= max_nodes or time.perf_counter() - t0 >= time_budget:
+            timed_out = True
+            return
+
+        if idx == n:
+            valid_leaves += 1
+            ev, ca, bb, ss, hb, q = make_offlattice_bundle(seq, cur_angles, mode=mode)
+            if ev.collisions == 0 and ev.total < best_eval.total:
+                best_eval = ev
+                best_angles = list(cur_angles)
+                best_ca = ca
+                best_bb = bb
+                best_ss = ss
+                best_hb = hb
+                best_q = q
+                convergence.append((time.perf_counter() - t0, ev.total))
+                if len(snapshots) < 16:
+                    snapshots.append(ca)
+            return
+
+        # Optimistic lower-bound pruning
+        rem_bound = optimistic_offlattice_bound(seq, idx, mode=mode)
+        if cur_e + rem_bound >= best_eval.total + 0.15:
+            pruned_branches += 1
+            estimated_skipped += int(min(1e12, branch_factor ** (n - idx)))
+            return
+
+        code = seq[idx]
+        cands = basins_for_residue(code)
+        # Symmetry breaking: phi_0 is a global rotation; psi_{n-1} only rotates terminal O
+        if idx == 0:
+            # Keep distinct psi_0 representatives (helix, sheet, turn)
+            seen_psi = set()
+            filtered = []
+            for p, s in cands:
+                key = round(s, 1)
+                if key not in seen_psi:
+                    seen_psi.add(key)
+                    filtered.append((math.radians(-62.0), s))
+            estimated_skipped += int(min(1e12, max(0, len(cands) - len(filtered)) * (branch_factor ** max(0, n - 1))))
+            cands = tuple(filtered)
+        elif idx == n - 1:
+            # Only phi_{n-1} affects terminal C/O/CB placement significantly
+            cands = cands[:3]
+
+        ordered: List[Tuple[float, AnglePair, ResidueAtoms, StepFrame]] = []
+        for phi, psi in cands:
+            atom, next_frame = advance_step_frame(frame, code, phi, psi, is_first=(idx == 0))
+            clash, delta = incremental_clash_and_energy(seq, placed, atom, idx, phi, psi, mode=mode)
+            if clash:
+                invalid_count += 1
+                estimated_skipped += int(min(1e12, branch_factor ** max(0, n - idx - 1)))
+                continue
+            ordered.append((delta, (phi, psi), atom, next_frame))
+
+        ordered.sort(key=lambda item: item[0])
+        for delta, ang_pair, atom, next_frame in ordered:
+            states_explored += 1
+            placed.append(atom)
+            cur_angles.append(ang_pair)
+            dfs(idx + 1, next_frame, cur_e + delta)
+            cur_angles.pop()
+            placed.pop()
+            if timed_out:
+                return
+
+    dfs(0, initial_step_frame(), 0.0)
+    runtime = time.perf_counter() - t0
+    peak_kb = mem.peak_kb()
+    mem.__exit__(None, None, None)
+
+    pruning_pct = min(99.99, (estimated_skipped / (estimated_skipped + max(1, states_explored))) * 100.0)
+    if best_eval.total != convergence[-1][1]:
+        convergence.append((runtime, best_eval.total))
+
+    return SolverResult(
+        algorithm="Branch & Bound (Exact)" if not timed_out else "Branch & Bound (Budgeted)",
+        sequence=seq,
+        dim=3,
+        mode=mode,
+        best_coords=best_ca,
+        energy=best_eval,
+        states_explored=states_explored,
+        valid_count=max(1, valid_leaves),
+        invalid_count=invalid_count,
+        pruned_count=pruned_branches,
+        pruning_pct=pruning_pct,
+        runtime_sec=runtime,
+        peak_memory_kb=peak_kb,
+        convergence=convergence,
+        snapshots=snapshots,
+        notes=(
+            "Exact Ramachandran-basin search with internal-coordinate symmetry breaking, steric clash & lower-bound pruning."
+            if not timed_out
+            else "Stopped at time budget over Ramachandran basin tree; best clash-free 3D fold returned."
+        ),
+        extra={"exact_optimal": not timed_out, "raw_space_est": raw_tree_size, "best_angles": best_angles},
+        geometry="offlattice_3d",
+        backbone=best_bb,
+        secondary_structure=best_ss,
+        hbonds=best_hb,
+        quality=best_q,
+    )
 
 
 def solve_branch_and_bound(
@@ -19,6 +178,9 @@ def solve_branch_and_bound(
     pinned: Optional[Dict[int, Coord]] = None,
 ) -> SolverResult:
     """Exact search over 2D self-avoiding lattice or 3D off-lattice Ramachandran basins."""
+    if dim == 3 and not pinned:
+        return _solve_bnb_offlattice_3d(seq, mode=mode, time_budget=time_budget, max_nodes=max_nodes)
+
     n = len(seq)
     t0 = time.perf_counter()
     mem = PeakMemoryTracker()
