@@ -198,3 +198,287 @@ def _torque_sign_for_pair(atoms: np.ndarray, i: int, j: int, k: int, use_psi: bo
 
 # ---------------------------------------------------------------------------
 # Ultra-Lean Pre-Allocated In-Place Biophysical Scorer (Exact Parity!)
+# ---------------------------------------------------------------------------
+class _LeanInplaceScorer:
+    """Exact biophysical force-field evaluator using pre-allocated scratch arrays (~100 KB max)."""
+
+    def __init__(self, seq: str, mode: str, has_H: np.ndarray) -> None:
+        self.seq = seq
+        self.mode = mode
+        self.n = n = len(seq)
+        self.has_H = has_H
+        self.priors: SequencePriors = predict_sequence_priors(seq, mode=mode)
+
+        radii = np.array([SIDECHAIN_RADIUS[c] for c in seq], dtype=np.float64)
+        charges = np.array([AA_BY_CODE[c].charge for c in seq], dtype=np.float64)
+        self.is_ncap = np.array([c in _NCAP_CODES for c in seq], dtype=bool)
+        self.is_pro = np.array([c == "P" for c in seq], dtype=bool)
+        self.np_idx = np.nonzero(~self.is_pro)[0]
+        self.p_idx = np.nonzero(self.is_pro)[0]
+        self.m_np = self.np_idx.size
+        self.disallow_l = ~np.array([c in ("G", "N", "D", "S", "H") for c in seq], dtype=bool)[self.np_idx]
+        self.np_ar = np.arange(self.m_np)
+        self.hp_np = self.priors.win_helix_pref[self.np_idx]
+        self.sp_np = self.priors.win_sheet_pref[self.np_idx]
+        self.tp_np = self.priors.win_turn_pref[self.np_idx]
+
+        self.triu2 = np.triu(np.ones((n, n), dtype=bool), k=2)
+        self.not_triu2 = ~self.triu2
+        self.sep3 = np.triu(np.ones((n, n), dtype=bool), k=3)
+        self.not_sep3 = ~self.sep3
+
+        self.min_cb_sq = (0.70 * (radii[:, None] + radii[None, :])) ** 2
+        self.min_cb_sq = self.min_cb_sq.astype(np.float32)
+        self.min_cb_sq[self.not_triu2] = -1.0
+
+        pair_w = np.zeros((n, n), dtype=np.float32)
+        q_prod = np.zeros((n, n), dtype=np.float32)
+        cys_mat = np.zeros((n, n), dtype=bool)
+        for i in range(n):
+            ci = seq[i]
+            qi = charges[i]
+            for j in range(i + 3, n):
+                cj = seq[j]
+                pair_w[i, j] = pair_interaction(ci, cj, mode=mode) * 0.90
+                if mode == "mj":
+                    q_prod[i, j] = qi * charges[j]
+                    if j - i >= 4 and ci == "C" and cj == "C":
+                        cys_mat[i, j] = True
+        self.pair_w = pair_w
+        self.q_prod = q_prod
+        self.has_elec = mode == "mj" and bool(np.any(q_prod != 0.0))
+        self.cys_mat = cys_mat
+        self.has_cys = bool(np.any(cys_mat))
+
+        self.solv_w = np.array(
+            [-0.22 if is_hydrophobic(c) else (0.14 if AA_BY_CODE[c].charge != 0 else 0.04) for c in seq],
+            dtype=np.float64,
+        )
+        self.ideal_rg = 2.20 * (max(1, n) ** 0.38)
+        self.target_coord = min(6.2, 2.2 + 0.14 * n)
+
+        # Single reusable workspace buffers (NO per-step matrix mallocs!)
+        self.d2 = np.empty((n, n), dtype=np.float64)
+        self.d2_ca = np.empty((n, n), dtype=np.float64)
+        self.tmp3 = np.empty((n, 3), dtype=np.float64)
+        self.r2 = np.empty(n, dtype=np.float64)
+        self.coord = np.empty(n, dtype=np.float64)
+        self.dp_b = np.empty((self.m_np, 6), dtype=np.float64)
+        self.ds_b = np.empty((self.m_np, 6), dtype=np.float64)
+
+    def score(self, atoms: np.ndarray, phi: np.ndarray, psi: np.ndarray, reject: bool = True) -> Tuple[float, int]:
+        n = self.n
+        N_a = atoms[:, _IDX_N]
+        H_a = atoms[:, _IDX_H]
+        CA = atoms[:, _IDX_CA]
+        C_a = atoms[:, _IDX_C]
+        CB = atoms[:, _IDX_CB]
+        SC = atoms[:, _IDX_SC]
+        O_a = atoms[:, _IDX_O]
+
+        d2 = self.d2
+        d2_ca = self.d2_ca
+        tmp3 = self.tmp3
+        r2 = self.r2
+
+        # 1. Fast BLAS CA-CA^2 clash check (~15 us)
+        np.multiply(CA, CA, out=tmp3)
+        np.sum(tmp3, axis=1, out=r2)
+        np.dot(CA, CA.T, out=d2_ca)
+        d2_ca *= -2.0
+        d2_ca += r2[:, None]
+        d2_ca += r2[None, :]
+        d2_ca[self.not_triu2] = 1e6
+        ca_clash_mask = d2_ca < 12.60
+        if reject and np.any(ca_clash_mask):
+            return 1e6, 1
+
+        # 2. Fast BLAS CB-CB^2 clash check (~15 us)
+        np.multiply(CB, CB, out=tmp3)
+        np.sum(tmp3, axis=1, out=r2)
+        np.dot(CB, CB.T, out=d2)
+        d2 *= -2.0
+        d2 += r2[:, None]
+        d2 += r2[None, :]
+        d2[self.not_triu2] = 1e6
+        cb_clash_mask = d2 < self.min_cb_sq
+        if reject and np.any(cb_clash_mask):
+            return 1e6, 1
+
+        # 3. Backbone N/O clashes ONLY on close pairs (CA-CA < 6.6 A)
+        collisions = int(np.count_nonzero(ca_clash_mask | cb_clash_mask))
+        vi, vj = np.nonzero(d2_ca < 43.56)
+        if vi.size > 0:
+            d = N_a[vi] - CA[vj]
+            bbc = (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) < 8.12
+            d = N_a[vj] - CA[vi]
+            bbc |= (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) < 8.12
+            d = O_a[vi] - CA[vj]
+            bbc |= (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) < 7.56
+            d = O_a[vj] - CA[vi]
+            bbc |= (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) < 7.56
+            d = O_a[vi] - O_a[vj]
+            bbc |= (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) < 6.50
+            d = N_a[vi] - N_a[vj]
+            bbc |= (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) < 6.50
+            if reject and np.any(bbc):
+                return 1e6, 1
+            if not reject:
+                collisions += int(np.count_nonzero(bbc & (~ca_clash_mask[vi, vj]) & (~cb_clash_mask[vi, vj])))
+
+        # 4. Disulfides + local coordination-number solvation from CB d2
+        interaction = 0.0
+        if self.has_cys:
+            ci_c, cj_c = np.nonzero(self.cys_mat & (d2 < 36.0) & (~ca_clash_mask) & (~cb_clash_mask))
+            if ci_c.size > 0:
+                dc = np.sqrt(d2[ci_c, cj_c])
+                interaction += float((-3.2 * np.exp(-((dc - 4.05) / 0.75) ** 2)).sum())
+
+        solv_e = 0.0
+        if n >= 5:
+            coord = self.coord
+            coord.fill(0.0)
+            si, sj = np.nonzero(d2 < 144.0)
+            if si.size > 0:
+                sig = 1.0 / (1.0 + np.exp((np.sqrt(d2[si, sj]) - 7.8) / 1.1))
+                np.add.at(coord, si, sig)
+                np.add.at(coord, sj, sig)
+            solv_e = float(np.dot(self.solv_w, coord - self.target_coord))
+
+        # 5. SC-SC contacts + soft VdW cushion + screened Debye-Huckel electrostatics
+        np.multiply(SC, SC, out=tmp3)
+        np.sum(tmp3, axis=1, out=r2)
+        np.dot(SC, SC.T, out=d2)
+        d2 *= -2.0
+        d2 += r2[:, None]
+        d2 += r2[None, :]
+        d2[self.not_sep3] = 1e6
+        if not reject and collisions > 0:
+            d2[ca_clash_mask | cb_clash_mask] = 1e6
+
+        ci_s, cj_s = np.nonzero(d2 < 72.25)
+        if ci_s.size > 0:
+            ds = np.sqrt(d2[ci_s, cj_s])
+            pw = self.pair_w[ci_s, cj_s]
+            sw = np.where(ds <= 6.1, 1.0, 0.5 * (1.0 + np.cos(math.pi * (ds - 6.1) / 2.4)))
+            interaction += float(np.dot(sw, pw))
+            tight = ds < 2.8
+            if np.any(tight):
+                pen = 2.8 - ds[tight]
+                interaction += float(1.4 * np.dot(pen, pen))
+
+        if self.has_elec:
+            ei, ej = np.nonzero((self.q_prod != 0.0) & (d2 < 121.0))
+            if ei.size > 0:
+                de = np.sqrt(d2[ei, ej])
+                interaction += float((2.6 * self.q_prod[ei, ej] * np.exp(-de / 7.5) / np.maximum(3.2, de)).sum())
+
+        # 6. Cooperative backbone H-bonds ONLY on close pairs (CA-CA < 8.5 A)
+        hi, hj = np.nonzero(self.sep3 & (d2_ca < 72.25))
+        if hi.size > 0:
+            has_H = self.has_H
+            m1 = has_H[hj]
+            m2 = has_H[hi]
+            oi = np.concatenate((hi[m1], hj[m2]))
+            jh = np.concatenate((hj[m1], hi[m2]))
+            if oi.size > 0:
+                oh = H_a[jh] - O_a[oi]
+                d2oh = oh[:, 0] * oh[:, 0] + oh[:, 1] * oh[:, 1] + oh[:, 2] * oh[:, 2]
+                okd = (d2oh < 6.76) & (d2oh > 2.25)
+                if np.any(okd):
+                    io = oi[okd]
+                    jhs = jh[okd]
+                    ohv = oh[okd]
+                    dv = np.sqrt(d2oh[okd])
+                    nhv = H_a[jhs] - N_a[jhs]
+                    cnho = -(nhv[:, 0] * ohv[:, 0] + nhv[:, 1] * ohv[:, 1] + nhv[:, 2] * ohv[:, 2]) / (1.010 * dv)
+                    cov = O_a[io] - C_a[io]
+                    ccoh = (cov[:, 0] * ohv[:, 0] + cov[:, 1] * ohv[:, 1] + cov[:, 2] * ohv[:, 2]) / (1.231 * dv)
+                    oka = (cnho >= 0.52) & (ccoh >= 0.22)
+                    if np.any(oka):
+                        i_ok = io[oka]
+                        j_ok = jhs[oka]
+                        d_ok = dv[oka]
+                        s_ok = np.abs(j_ok - i_ok)
+                        bw = np.where(s_ok >= 5, -1.85, np.where(s_ok == 4, -1.60, -1.15))
+                        eha = (
+                            bw
+                            * np.exp(-((d_ok - 1.98) / 0.35) ** 2)
+                            * ((cnho[oka] - 0.52) / 0.48)
+                            * ((ccoh[oka] - 0.22) / 0.78)
+                        )
+                        interaction += float(eha.sum())
+                        sm = eha < -0.35
+                        if np.any(sm):
+                            hset = set()
+                            sset = set()
+                            for a, b in zip(i_ok[sm].tolist(), j_ok[sm].tolist()):
+                                if b - a == 4:
+                                    hset.add(a)
+                                elif abs(b - a) >= 5:
+                                    sset.add((a, b))
+                            for a in hset:
+                                if (a + 1) in hset:
+                                    interaction -= 0.42
+                                if (a - 1) not in hset and a > 0 and self.is_ncap[a - 1]:
+                                    interaction -= 0.35
+                            for a, b in sset:
+                                if (b, a) in sset or (a + 2, b - 2) in sset or (a + 2, b + 2) in sset:
+                                    interaction -= 0.50
+
+        # 7. Windowed Ramachandran energy (in-place)
+        rama_e = 0.0
+        if self.m_np > 0:
+            dp_b = self.dp_b
+            ds_b = self.ds_b
+            np.subtract(phi[self.np_idx][:, None], _B_PHI[None, :], out=dp_b)
+            dp_b += math.pi
+            np.remainder(dp_b, 2.0 * math.pi, out=dp_b)
+            dp_b -= math.pi
+            dp_b *= _B_INV_SP[None, :]
+            np.subtract(psi[self.np_idx][:, None], _B_PSI[None, :], out=ds_b)
+            ds_b += math.pi
+            np.remainder(ds_b, 2.0 * math.pi, out=ds_b)
+            ds_b -= math.pi
+            ds_b *= _B_INV_SS[None, :]
+            np.multiply(dp_b, dp_b, out=dp_b)
+            np.multiply(ds_b, ds_b, out=ds_b)
+            dp_b += ds_b
+            if np.any(self.disallow_l):
+                dp_b[self.disallow_l, 5] = 1e9
+            bi = np.argmin(dp_b, axis=1)
+            bd2 = dp_b[self.np_ar, bi]
+            rama_e += float(np.maximum(0.0, bd2 - 1.6).sum() * 0.40)
+            if self.mode != "hp":
+                ib = bd2 < 2.2
+                if np.any(ib):
+                    bon = np.where(bi == 0, self.hp_np, np.where((bi == 1) | (bi == 2), self.sp_np, self.tp_np))
+                    rama_e += float(bon[ib].sum())
+
+        if self.p_idx.size > 0:
+            pp = phi[self.p_idx][:, None]
+            ps = psi[self.p_idx][:, None]
+            dpp = ((pp - _PRO_PHI[None, :] + math.pi) % (2.0 * math.pi) - math.pi) / 0.30
+            dss = ((ps - _PRO_PSI[None, :] + math.pi) % (2.0 * math.pi) - math.pi) / 0.55
+            bd2p = np.min(dpp * dpp + dss * dss, axis=1)
+            rama_e += float((np.maximum(0.0, bd2p - 1.5) * 0.45 + np.where(psi[self.p_idx] < -0.18, 1.45, 0.0)).sum())
+            if self.mode != "hp":
+                rama_e += float(self.p_idx.size) * (_TURN_PREF["P"] * 0.45)
+
+        # 8. Flory Rg compactness envelope (in-place)
+        mx = float(CA[:, 0].mean())
+        my = float(CA[:, 1].mean())
+        mz = float(CA[:, 2].mean())
+        tmp3[:, 0] = CA[:, 0] - mx
+        tmp3[:, 1] = CA[:, 1] - my
+        tmp3[:, 2] = CA[:, 2] - mz
+        np.multiply(tmp3, tmp3, out=tmp3)
+        rg = math.sqrt(float(tmp3.sum()) / n)
+        rg_ex = max(0.0, rg - self.ideal_rg)
+        compact_e = 0.45 * (rg_ex * rg_ex) + 0.05 * rg
+
+        return interaction + collisions * 85.0 + rama_e + solv_e + compact_e, collisions
+
+
+# ---------------------------------------------------------------------------
+# PDB-Calibrated Super-Secondary Topology Templates
