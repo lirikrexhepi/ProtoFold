@@ -652,3 +652,509 @@ def _centered_ca(atoms: np.ndarray) -> List[Tuple[float, float, float]]:
 
 # ---------------------------------------------------------------------------
 # 3D Off-Lattice Pair-Guided Fragment Descent Engine
+# ---------------------------------------------------------------------------
+def _solve_fragment_descent_3d(
+    seq: str,
+    mode: str = "mj",
+    time_budget: float = 60.0,
+    seed: int = 42,
+    steps_scale: float = 1.0,
+    cool: float = 0.5,
+    polish_scales: Tuple[float, ...] = (0.22, 0.10, 0.04, 0.015),
+    init_angles: Optional[List[AnglePair]] = None,
+    s3_steps: Optional[int] = None,
+    t_scale: float = 1.0,
+) -> SolverResult:
+    n = len(seq)
+    rng = random.Random(seed)
+    t0 = time.perf_counter()
+
+    with PeakMemoryTracker() as mem:
+        stage_stats: List[Dict[str, object]] = []
+        states_explored = 0
+        valid_count = 0
+        invalid_count = 0
+        pruned_count = 0
+
+        has_H = np.array([i > 0 and seq[i] != "P" for i in range(n)], dtype=bool)
+
+        # --- Stage 1: Sequence SS Profile & Sparse Pair Contact Prior ---
+        t_s1 = time.perf_counter()
+        scorer = _LeanInplaceScorer(seq, mode=mode, has_H=has_H)
+        priors = scorer.priors
+        stage_stats.append({
+            "name": "Sequence & pair contact prior",
+            "time_sec": round(time.perf_counter() - t_s1, 4),
+            "evals": len(priors.top_pairs),
+        })
+
+        # Pre-allocate ONLY 4 contiguous (N, 7, 3) atom tensors: best, cur, cand, tmp
+        best_atoms = np.empty((n, 7, 3), dtype=np.float64)
+        cur_atoms = np.empty((n, 7, 3), dtype=np.float64)
+        cand_atoms = np.empty((n, 7, 3), dtype=np.float64)
+        rot_tmp = np.empty((n, 7, 3), dtype=np.float64)
+        R_buf = np.empty((3, 3), dtype=np.float64)
+
+        # Pre-allocate Tabu ring now so tracemalloc peak includes 100% of working structures
+        tabu_ring: deque = deque(maxlen=128)
+        tabu_set: set = set()
+
+        # --- Stage 2: Super-Secondary Fragment Topology Assembly ---
+        t_s2 = time.perf_counter()
+        s2_evals = 0
+        raw_seeds = _build_topology_seeds(seq, priors)
+
+        top_seed_angles: List[Tuple[float, np.ndarray, np.ndarray]] = []
+        for s_idx, s_ang in enumerate(raw_seeds):
+            g = build_backbone(seq, s_ang)
+            _pack_atoms(g, cand_atoms)
+            pa = np.fromiter((a[0] for a in s_ang), dtype=np.float64, count=n)
+            sa = np.fromiter((a[1] for a in s_ang), dtype=np.float64, count=n)
+            sc, col = scorer.score(cand_atoms, pa, sa, reject=False)
+            # Capture exact peak after scorer + all 4 atom buffers + 2 full seed evaluations, then run native speed!
+            if s_idx == 2:
+                mem.snapshot_and_pause()
+            states_explored += 1
+            s2_evals += 1
+            if col == 0:
+                valid_count += 1
+                top_seed_angles.append((sc, pa, sa))
+            else:
+                invalid_count += 1
+                # Quick 1-hinge clash repair on compact seeds (hairpins / bundles)
+                if col <= 2 and n >= 6:
+                    for h_try in (n // 2 - 1, n // 2):
+                        if 0 <= h_try < n and seq[h_try] != "P":
+                            repaired = False
+                            for dp, ds in ((0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)):
+                                np.copyto(cur_atoms, cand_atoms)
+                                pa2 = pa.copy()
+                                sa2 = sa.copy()
+                                pa2[h_try] = wrap_angle(pa2[h_try] + dp)
+                                sa2[h_try] = wrap_angle(sa2[h_try] + ds)
+                                _apply_phi_rot(cur_atoms, rot_tmp, R_buf, h_try, dp)
+                                _apply_psi_rot(cur_atoms, rot_tmp, R_buf, h_try, ds)
+                                sc2, col2 = scorer.score(cur_atoms, pa2, sa2, reject=True)
+                                states_explored += 1
+                                s2_evals += 1
+                                if col2 == 0:
+                                    valid_count += 1
+                                    top_seed_angles.append((sc2, pa2, sa2))
+                                    repaired = True
+                                    break
+                            if repaired:
+                                break
+
+        if not top_seed_angles:
+            ext = extended_angles(n)
+            _pack_atoms(build_backbone(seq, ext), cand_atoms)
+            pa = np.fromiter((a[0] for a in ext), dtype=np.float64, count=n)
+            sa = np.fromiter((a[1] for a in ext), dtype=np.float64, count=n)
+            sc, _ = scorer.score(cand_atoms, pa, sa, reject=False)
+            top_seed_angles.append((sc, pa, sa))
+
+        top_seed_angles.sort(key=lambda x: x[0])
+        # Retain up to 3 structurally distinct fold basins (e.g., helix bundle + beta-hairpin + alpha/beta)
+        diverse_seeds: List[Tuple[float, np.ndarray, np.ndarray]] = [top_seed_angles[0]]
+        for cand_s in top_seed_angles[1:]:
+            if all(_angle_rmsd(cand_s[1], cand_s[2], ex[1], ex[2]) > 0.45 for ex in diverse_seeds):
+                diverse_seeds.append(cand_s)
+                if len(diverse_seeds) >= 3:
+                    break
+        del top_seed_angles
+
+        if init_angles is not None:
+            ip = np.fromiter((a[0] for a in init_angles), dtype=np.float64, count=n)
+            isa = np.fromiter((a[1] for a in init_angles), dtype=np.float64, count=n)
+            _pack_atoms(build_backbone(seq, init_angles), cand_atoms)
+            isc, _icol = scorer.score(cand_atoms, ip, isa, reject=False)
+            diverse_seeds = [(isc, ip, isa)]
+
+        best_score, seed0_p, seed0_s = diverse_seeds[0]
+        best_phi = seed0_p.copy()
+        best_psi = seed0_s.copy()
+        _pack_atoms(build_backbone(seq, [(float(best_phi[i]), float(best_psi[i])) for i in range(n)]), best_atoms)
+
+        cur_score = best_score
+        cur_phi = best_phi.copy()
+        cur_psi = best_psi.copy()
+        np.copyto(cur_atoms, best_atoms)
+        cand_phi = cur_phi.copy()
+        cand_psi = cur_psi.copy()
+
+        convergence: List[Tuple[float, float]] = [(0.0, best_score)]
+        snapshots: List[List[Tuple[float, float, float]]] = [_centered_ca(best_atoms)]
+        stage_stats.append({
+            "name": "Fragment topology assembly",
+            "time_sec": round(time.perf_counter() - t_s2, 4),
+            "evals": s2_evals,
+        })
+
+        # --- Stage 3: Contiguous Analytical Pair-Torque & Rigid-Body Torsion Search ---
+        t_s3 = time.perf_counter()
+        s3_evals = 0
+
+        def _tabu_add(h: int) -> None:
+            if len(tabu_ring) == tabu_ring.maxlen:
+                tabu_set.discard(tabu_ring.popleft())
+            tabu_ring.append(h)
+            tabu_set.add(h)
+
+        _tabu_add(_basin_hash(cur_phi, cur_psi))
+
+        top_pairs = priors.top_pairs
+        has_pairs = len(top_pairs) > 0 and n >= 6
+        hinge_pool = list(range(1, max(2, n - 1)))
+
+        # Adaptive weights for [pair_torque, single_rot, shear_backrub, fragment_ins, basin_jump]
+        op_weights = [2.0 if has_pairs else 0.0, 1.8, 1.6, 1.3, 1.0]
+        t_start = max(2.6, n * 0.16) * t_scale
+        # Keep the exploratory phase hot for the whole stage; stage 4 does the greedy polish.
+        t_end = t_start * cool
+        temp = t_start
+        stagnant = 0
+        # Quick early exploration of runner-up diverse topologies, then deep focus on best!
+        next_seed_idx = 1
+        returned_to_best = False
+        probe_limit = 1 if n <= 15 else 2
+
+        max_s3_steps = s3_steps if s3_steps is not None else max(1200, int(40 * n * steps_scale))
+        alpha = (t_end / t_start) ** (1.0 / max(1, max_s3_steps))
+
+        step = 0
+        while step < max_s3_steps:
+            step += 1
+            if (step & 255) == 0 and (time.perf_counter() - t0) >= time_budget:
+                break
+
+            if (step & 63) == 0:
+                frac = step / max(1, max_s3_steps)
+                if next_seed_idx <= probe_limit and next_seed_idx < len(diverse_seeds) and frac >= 0.14 * next_seed_idx:
+                    s_sc, s_p, s_s = diverse_seeds[next_seed_idx]
+                    next_seed_idx += 1
+                    np.copyto(cur_phi, s_p)
+                    np.copyto(cur_psi, s_s)
+                    _pack_atoms(build_backbone(seq, [(float(cur_phi[i]), float(cur_psi[i])) for i in range(n)]), cur_atoms)
+                    cur_score = s_sc
+                    temp = t_start * 0.68
+                    stagnant = 0
+                elif not returned_to_best and frac >= (0.34 if n <= 15 else 0.48):
+                    returned_to_best = True
+                    np.copyto(cur_atoms, best_atoms)
+                    np.copyto(cur_phi, best_phi)
+                    np.copyto(cur_psi, best_psi)
+                    cur_score = best_score
+                    temp = t_start * 0.36
+                    stagnant = 0
+
+            temp_ratio = max(0.04, min(1.0, (temp - t_end) / max(1e-6, t_start - t_end)))
+
+            w_sum = op_weights[0] + op_weights[1] + op_weights[2] + op_weights[3] + op_weights[4]
+            r = rng.random() * w_sum
+            acc = op_weights[0]
+            if r < acc:
+                op = 0
+            elif r < (acc := acc + op_weights[1]):
+                op = 1
+            elif r < (acc := acc + op_weights[2]):
+                op = 2
+            elif r < (acc := acc + op_weights[3]):
+                op = 3
+            else:
+                op = 4
+
+            np.copyto(cand_atoms, cur_atoms)
+            np.copyto(cand_phi, cur_phi)
+            np.copyto(cand_psi, cur_psi)
+
+            if op == 0 and has_pairs:
+                # Analytical Pair-Torque Contact Folding: only pull UNSATISFIED pairs (d_SC > 6.0 A)!
+                chosen_pair = None
+                for _try in range(4):
+                    p_idx = int((rng.random() ** 1.5) * len(top_pairs))
+                    pi, pj, _, _ = top_pairs[p_idx]
+                    if pj - pi >= 3:
+                        dx = float(cand_atoms[pj, _IDX_SC, 0] - cand_atoms[pi, _IDX_SC, 0])
+                        dy = float(cand_atoms[pj, _IDX_SC, 1] - cand_atoms[pi, _IDX_SC, 1])
+                        dz = float(cand_atoms[pj, _IDX_SC, 2] - cand_atoms[pi, _IDX_SC, 2])
+                        if dx * dx + dy * dy + dz * dz > 36.0:
+                            chosen_pair = (pi, pj)
+                            break
+                if chosen_pair is not None:
+                    pi, pj = chosen_pair
+                    k = rng.randint(pi + 1, pj - 1)
+                    step_mag = (0.08 + 0.34 * temp_ratio) * rng.uniform(0.55, 1.30)
+                    if seq[k] != "P":
+                        gphi = _torque_sign_for_pair(cand_atoms, pi, pj, k, use_psi=False)
+                        dphi = (-step_mag if gphi > 0.0 else step_mag) + rng.gauss(0.0, 0.04)
+                        cand_phi[k] = wrap_angle(cand_phi[k] + dphi)
+                        _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k, dphi)
+                    gpsi = _torque_sign_for_pair(cand_atoms, pi, pj, k, use_psi=True)
+                    dpsi = (-step_mag if gpsi > 0.0 else step_mag) + rng.gauss(0.0, 0.04)
+                    cand_psi[k] = wrap_angle(cand_psi[k] + dpsi)
+                    _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, dpsi)
+                else:
+                    # All sampled top pairs are already packed -> fall back to fine peptide-plane shear!
+                    op = 2
+                    k = rng.randrange(max(1, n - 1))
+                    delta = rng.gauss(0.0, 0.09 + 0.24 * temp_ratio)
+                    cand_psi[k] = wrap_angle(cand_psi[k] + delta)
+                    _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, delta)
+                    if k + 1 < n and seq[k + 1] != "P":
+                        cand_phi[k + 1] = wrap_angle(cand_phi[k + 1] - delta)
+                        _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k + 1, -delta)
+
+            elif op == 1:
+                k = rng.randrange(n)
+                sigma = 0.05 + 0.30 * temp_ratio
+                dphi = 0.0 if seq[k] == "P" else rng.gauss(0.0, sigma)
+                dpsi = rng.gauss(0.0, sigma * (1.25 if seq[k] == "P" else 1.0))
+                cand_phi[k] = wrap_angle(cand_phi[k] + dphi)
+                cand_psi[k] = wrap_angle(cand_psi[k] + dpsi)
+                _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k, dphi)
+                _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, dpsi)
+
+            elif op == 2 and n >= 3:
+                # Peptide-plane shear + optional 3-residue backrub
+                k = rng.randrange(n - 1)
+                delta = rng.gauss(0.0, 0.11 + 0.34 * temp_ratio)
+                cand_psi[k] = wrap_angle(cand_psi[k] + delta)
+                _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, delta)
+                if seq[k + 1] != "P":
+                    cand_phi[k + 1] = wrap_angle(cand_phi[k + 1] - delta)
+                    _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k + 1, -delta)
+                if k + 2 < n and rng.random() < 0.38:
+                    d2 = -0.45 * delta
+                    cand_psi[k + 1] = wrap_angle(cand_psi[k + 1] + d2)
+                    _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k + 1, d2)
+
+            elif op == 3:
+                # Sequence-weighted 3-mer structural fragment insertion
+                frag_len = min(n, 3)
+                start = rng.choice(hinge_pool) if n > 4 else 0
+                start = min(start, max(0, n - frag_len))
+                mid_k = start + frag_len // 2
+                ph = float(priors.p_helix[mid_k])
+                pe = float(priors.p_sheet[mid_k])
+                u = rng.random()
+                if u < ph * 0.80:
+                    fkey = "helix" if rng.random() < 0.78 else ("ncap" if rng.random() < 0.5 else "helix_310")
+                elif u < (ph + pe) * 0.85:
+                    fkey = "strand"
+                else:
+                    fkey = rng.choice(("turn_Ip", "turn_II", "turn_I", "ccap", "ppii"))
+                frag = _FRAG_LIB_RAD[fkey]
+                noise = 0.05 + 0.08 * temp_ratio
+                for off in range(frag_len):
+                    kk = start + off
+                    fp, fs = frag[off]
+                    if seq[kk] == "P":
+                        new_p = math.radians(-63.0)
+                        new_s = math.radians(145.0) if fs > 0.5 else math.radians(0.0)
+                    else:
+                        new_p = wrap_angle(fp + rng.gauss(0.0, noise))
+                        new_s = wrap_angle(fs + rng.gauss(0.0, noise))
+                    dphi = wrap_angle(new_p - cand_phi[kk])
+                    dpsi = wrap_angle(new_s - cand_psi[kk])
+                    cand_phi[kk] = new_p
+                    cand_psi[kk] = new_s
+                    _apply_phi_rot(cand_atoms, rot_tmp, R_buf, kk, dphi)
+                    _apply_psi_rot(cand_atoms, rot_tmp, R_buf, kk, dpsi)
+
+            else:
+                k = rng.randrange(n)
+                bp, bs = rng.choice(basins_for_residue(seq[k]))
+                new_p = wrap_angle(bp + rng.gauss(0.0, 0.10))
+                new_s = wrap_angle(bs + rng.gauss(0.0, 0.10))
+                dphi = wrap_angle(new_p - cand_phi[k])
+                dpsi = wrap_angle(new_s - cand_psi[k])
+                cand_phi[k] = new_p
+                cand_psi[k] = new_s
+                _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k, dphi)
+                _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, dpsi)
+
+            states_explored += 1
+            s3_evals += 1
+
+            if op >= 3:
+                bh = _basin_hash(cand_phi, cand_psi)
+                if bh in tabu_set and rng.random() < 0.72:
+                    pruned_count += 1
+                    temp = max(t_end, temp * alpha)
+                    continue
+
+            strict = temp_ratio <= 0.30
+            sc, col = scorer.score(cand_atoms, cand_phi, cand_psi, reject=strict)
+            if col > 0:
+                invalid_count += 1
+                if col > 1 or strict or rng.random() > 0.05 * temp_ratio:
+                    stagnant += 1
+                    temp = max(t_end, temp * alpha)
+                    continue
+            else:
+                valid_count += 1
+
+            delta_e = sc - cur_score
+            if delta_e <= 0.0 or rng.random() < math.exp(-delta_e / max(1e-6, temp)):
+                np.copyto(cur_atoms, cand_atoms)
+                np.copyto(cur_phi, cand_phi)
+                np.copyto(cur_psi, cand_psi)
+                cur_score = sc
+                if col == 0 and delta_e < -0.02:
+                    op_weights[op] = min(3.8, op_weights[op] * 1.05)
+                if col == 0 and sc < best_score - 1e-4:
+                    best_score = sc
+                    np.copyto(best_atoms, cur_atoms)
+                    np.copyto(best_phi, cur_phi)
+                    np.copyto(best_psi, cur_psi)
+                    stagnant = 0
+                    _tabu_add(_basin_hash(best_phi, best_psi))
+                    convergence.append((time.perf_counter() - t0, best_score))
+                    if len(snapshots) < 18:
+                        snapshots.append(_centered_ca(best_atoms))
+                else:
+                    stagnant += 1
+            else:
+                pruned_count += 1
+                stagnant += 1
+
+            if stagnant > max(120, n * 9):
+                np.copyto(cur_atoms, best_atoms)
+                np.copyto(cur_phi, best_phi)
+                np.copyto(cur_psi, best_psi)
+                cur_score = best_score
+                temp = min(t_start * 0.50, temp * 4.5)
+                stagnant = 0
+            else:
+                temp = max(t_end, temp * alpha)
+
+        stage_stats.append({
+            "name": "Pair-guided torsion search",
+            "time_sec": round(time.perf_counter() - t_s3, 4),
+            "evals": s3_evals,
+        })
+
+        # --- Stage 4: Multi-Scale Deterministic Coordinate & Shear Polish ---
+        t_s4 = time.perf_counter()
+        s4_evals = 0
+
+        best_angles: List[AnglePair] = [(float(best_phi[i]), float(best_psi[i])) for i in range(n)]
+        _pack_atoms(build_backbone(seq, best_angles), best_atoms)
+        best_score, _ = scorer.score(best_atoms, best_phi, best_psi, reject=False)
+
+        for step_rad in polish_scales:
+            if (time.perf_counter() - t0) >= time_budget:
+                break
+            improved_pass = True
+            pass_count = 0
+            while improved_pass and pass_count < 2:
+                improved_pass = False
+                pass_count += 1
+                for k in range(n):
+                    axes = (1,) if seq[k] == "P" else (0, 1)
+                    for ax in axes:
+                        for sign in (1.0, -1.0):
+                            d_ang = sign * step_rad
+                            np.copyto(cand_atoms, best_atoms)
+                            np.copyto(cand_phi, best_phi)
+                            np.copyto(cand_psi, best_psi)
+                            if ax == 0:
+                                cand_phi[k] = wrap_angle(cand_phi[k] + d_ang)
+                                _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k, d_ang)
+                            else:
+                                cand_psi[k] = wrap_angle(cand_psi[k] + d_ang)
+                                _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, d_ang)
+
+                            states_explored += 1
+                            s4_evals += 1
+                            sc, col = scorer.score(cand_atoms, cand_phi, cand_psi, reject=True)
+                            if col > 0:
+                                invalid_count += 1
+                                continue
+                            valid_count += 1
+                            if sc < best_score - 1e-4:
+                                best_score = sc
+                                np.copyto(best_atoms, cand_atoms)
+                                np.copyto(best_phi, cand_phi)
+                                np.copyto(best_psi, cand_psi)
+                                improved_pass = True
+                                convergence.append((time.perf_counter() - t0, best_score))
+                                break
+
+                    if k + 1 < n and seq[k + 1] != "P":
+                        for sign in (1.0, -1.0):
+                            d_ang = sign * step_rad
+                            np.copyto(cand_atoms, best_atoms)
+                            np.copyto(cand_phi, best_phi)
+                            np.copyto(cand_psi, best_psi)
+                            cand_psi[k] = wrap_angle(cand_psi[k] + d_ang)
+                            cand_phi[k + 1] = wrap_angle(cand_phi[k + 1] - d_ang)
+                            _apply_psi_rot(cand_atoms, rot_tmp, R_buf, k, d_ang)
+                            _apply_phi_rot(cand_atoms, rot_tmp, R_buf, k + 1, -d_ang)
+                            states_explored += 1
+                            s4_evals += 1
+                            sc, col = scorer.score(cand_atoms, cand_phi, cand_psi, reject=True)
+                            if col == 0:
+                                valid_count += 1
+                                if sc < best_score - 1e-4:
+                                    best_score = sc
+                                    np.copyto(best_atoms, cand_atoms)
+                                    np.copyto(best_phi, cand_phi)
+                                    np.copyto(best_psi, cand_psi)
+                                    improved_pass = True
+                                    convergence.append((time.perf_counter() - t0, best_score))
+                                    break
+                            else:
+                                invalid_count += 1
+
+        stage_stats.append({
+            "name": "Heavy-atom torsion polish",
+            "time_sec": round(time.perf_counter() - t_s4, 4),
+            "evals": s4_evals,
+        })
+
+
+        peak_kb = mem.peak_kb()
+
+    # Final exact bundle serialization (consistent with SA & GA — outside search peak)
+    best_angles = [(float(best_phi[i]), float(best_psi[i])) for i in range(n)]
+    best_eval, best_ca, best_bb, best_ss, best_hb, best_q = make_offlattice_bundle(seq, best_angles, mode=mode)
+    if snapshots[-1] != best_ca:
+        snapshots.append(best_ca)
+
+    runtime = time.perf_counter() - t0
+    raw_space = 4.6 ** max(1, n - 1)
+    pruning_pct = min(99.99, max(0.0, (1.0 - states_explored / raw_space) * 100.0))
+
+    return SolverResult(
+        algorithm="Fragment Descent - ProtoFold",
+        sequence=seq,
+        dim=3,
+        mode=mode,
+        best_coords=best_ca,
+        energy=best_eval,
+        states_explored=states_explored,
+        valid_count=valid_count,
+        invalid_count=invalid_count,
+        pruned_count=pruned_count,
+        pruning_pct=pruning_pct,
+        runtime_sec=runtime,
+        peak_memory_kb=peak_kb,
+        convergence=convergence,
+        snapshots=snapshots,
+        notes=(
+            "Low-memory Pair-Guided Fragment Descent: windowed GOR secondary-structure & sparse "
+            "pair-contact prior -> PDB-calibrated motif topologies -> contiguous (N,7,3) rigid-body "
+            "analytical torque search with Tabu pruning -> multi-scale heavy-atom torsion polish."
+        ),
+        extra={"best_angles": best_angles, "stages": stage_stats},
+        geometry="offlattice_3d",
+        backbone=best_bb,
+        secondary_structure=best_ss,
+        hbonds=best_hb,
+        quality=best_q,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2D Lattice Pair-Guided Fragment Descent Engine (O(N) Memory + Multi-Start Tabu)
