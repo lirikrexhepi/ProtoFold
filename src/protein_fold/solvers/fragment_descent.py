@@ -482,3 +482,173 @@ class _LeanInplaceScorer:
 
 # ---------------------------------------------------------------------------
 # PDB-Calibrated Super-Secondary Topology Templates
+# ---------------------------------------------------------------------------
+def _safe_angle(code: str, phi_deg: float, psi_deg: float) -> AnglePair:
+    if code == "P":
+        if -20.0 < psi_deg < 45.0:
+            return (math.radians(-63.0), math.radians(0.0))
+        if psi_deg >= 45.0:
+            return (math.radians(-63.0), math.radians(145.0))
+        return (math.radians(-63.0), math.radians(-35.0))
+    return (math.radians(phi_deg), math.radians(psi_deg))
+
+
+def _insert_beta_hairpin_turn(seq: str, ang: List[AnglePair], pos: int, variant: str = "Ip") -> None:
+    n = len(seq)
+    if pos < 1 or pos + 2 >= n:
+        return
+    if variant == "Ip":
+        if pos - 1 >= 0:
+            ang[pos - 1] = _safe_angle(seq[pos - 1], -155.0, 128.0)
+        ang[pos] = _safe_angle(seq[pos], 53.0, 46.0)
+        ang[pos + 1] = _safe_angle(seq[pos + 1], 71.0, 9.0)
+        ang[pos + 2] = _safe_angle(seq[pos + 2], -92.0, 142.0)
+    elif variant == "II":
+        ang[pos] = _safe_angle(seq[pos], -56.0, 118.0)
+        ang[pos + 1] = _safe_angle(seq[pos + 1], 78.0, 8.0)
+        ang[pos + 2] = _safe_angle(seq[pos + 2], -124.0, 136.0)
+    else:
+        ang[pos] = _safe_angle(seq[pos], -62.0, -28.0)
+        ang[pos + 1] = _safe_angle(seq[pos + 1], -90.0, 6.0)
+
+
+def _insert_helix_turn(seq: str, ang: List[AnglePair], pos: int) -> None:
+    n = len(seq)
+    if pos < 1 or pos + 2 >= n:
+        return
+    ang[pos] = _safe_angle(seq[pos], -90.0, 8.0)
+    ang[pos + 1] = _safe_angle(seq[pos + 1], 58.0, 40.0)
+    ang[pos + 2] = _safe_angle(seq[pos + 2], -105.0, 135.0)
+
+
+def _build_topology_seeds(seq: str, priors: SequencePriors) -> List[List[AnglePair]]:
+    """Build 14-18 biophysically diverse super-secondary topologies tailored to sequence priors."""
+    n = len(seq)
+    seeds: List[List[AnglePair]] = []
+
+    # 1. Direct GOR-SS predicted fold
+    ss_ang: List[AnglePair] = []
+    for i, c in enumerate(seq):
+        ph, pe, pc = float(priors.p_helix[i]), float(priors.p_sheet[i]), float(priors.p_coil[i])
+        if c == "P":
+            ss_ang.append(_safe_angle(c, -63.0, 145.0))
+        elif pc >= ph and pc >= pe:
+            ss_ang.append(_safe_angle(c, 55.0 if c in ("G", "N", "D") else -88.0, 42.0 if c in ("G", "N", "D") else 8.0))
+        elif ph >= pe:
+            ss_ang.append(_safe_angle(c, -62.0, -41.0))
+        else:
+            ss_ang.append(_safe_angle(c, -138.0, 138.0))
+    seeds.append(ss_ang)
+
+    # 2. Pure right-handed alpha-helix
+    seeds.append(helix_seed_angles(seq))
+
+    # 3. PDB-calibrated antiparallel beta-hairpins at top predicted turn hinges & midpoint
+    hinges = list(priors.turn_hinges[:2]) if priors.turn_hinges else []
+    mid = max(2, n // 2 - 1)
+    if mid not in hinges:
+        hinges.append(mid)
+    for h_pos in hinges[:2]:
+        hp1 = [_safe_angle(c, -138.0, 138.0) for c in seq]
+        _insert_beta_hairpin_turn(seq, hp1, h_pos, "Ip")
+        seeds.append(hp1)
+        hp2 = [_safe_angle(c, -138.0, 138.0) for c in seq]
+        _insert_beta_hairpin_turn(seq, hp2, h_pos, "II")
+        seeds.append(hp2)
+
+    # 4. Helix-Turn-Helix topologies
+    if n >= 9:
+        for tp in (mid, max(3, n // 3)):
+            ang = helix_seed_angles(seq)
+            _insert_helix_turn(seq, ang, tp)
+            seeds.append(ang)
+
+    # 5. Multi-element alpha/beta & beta-meander folds (for N >= 13)
+    if n >= 13:
+        t1 = max(3, n // 3 - 1)
+        t2 = min(n - 4, (2 * n) // 3 - 1)
+
+        b3 = [_safe_angle(c, -138.0, 138.0) for c in seq]
+        _insert_beta_hairpin_turn(seq, b3, t1, "Ip")
+        _insert_beta_hairpin_turn(seq, b3, t2, "II")
+        seeds.append(b3)
+
+        beh = [
+            _safe_angle(c, -62.0, -41.0) if i >= t2 + 2 else _safe_angle(c, -138.0, 138.0)
+            for i, c in enumerate(seq)
+        ]
+        _insert_beta_hairpin_turn(seq, beh, t1, "Ip")
+        _insert_helix_turn(seq, beh, t2)
+        seeds.append(beh)
+
+        bab = [
+            _safe_angle(c, -62.0, -41.0) if (t1 + 2 <= i < t2) else _safe_angle(c, -138.0, 138.0)
+            for i, c in enumerate(seq)
+        ]
+        _insert_helix_turn(seq, bab, t1)
+        _insert_helix_turn(seq, bab, t2)
+        seeds.append(bab)
+
+        hee = [
+            _safe_angle(c, -62.0, -41.0) if i < t1 else _safe_angle(c, -138.0, 138.0)
+            for i, c in enumerate(seq)
+        ]
+        _insert_helix_turn(seq, hee, t1)
+        _insert_beta_hairpin_turn(seq, hee, t2, "Ip")
+        seeds.append(hee)
+
+    # 6. Three-helix bundle & 4-element alpha/beta/alpha/beta (N >= 18 / 28)
+    if n >= 18:
+        ang3 = helix_seed_angles(seq)
+        _insert_helix_turn(seq, ang3, n // 3 - 1)
+        _insert_helix_turn(seq, ang3, (2 * n) // 3 - 1)
+        seeds.append(ang3)
+
+        if n >= 28:
+            q1, q2, q3 = n // 4 - 1, n // 2 - 1, (3 * n) // 4 - 1
+            abab = [
+                _safe_angle(c, -62.0, -41.0) if (q2 + 2 <= i < q3) else _safe_angle(c, -138.0, 138.0)
+                for i, c in enumerate(seq)
+            ]
+            _insert_beta_hairpin_turn(seq, abab, q1, "Ip")
+            _insert_helix_turn(seq, abab, q2)
+            _insert_beta_hairpin_turn(seq, abab, q3, "II")
+            seeds.append(abab)
+
+    # 7. Pair-pinch seeds targeting top predicted contacts
+    for idx_p in range(min(2, len(priors.top_pairs))):
+        i_p, j_p, _, kind = priors.top_pairs[idx_p]
+        mid_p = max(2, min(n - 4, (i_p + j_p) // 2))
+        if kind == "sheet_pair":
+            ang_p = [_safe_angle(c, -138.0, 138.0) for c in seq]
+            _insert_beta_hairpin_turn(seq, ang_p, mid_p, "Ip")
+        else:
+            ang_p = helix_seed_angles(seq)
+            _insert_helix_turn(seq, ang_p, mid_p)
+        seeds.append(ang_p)
+
+    seeds.append(extended_angles(n))
+    return seeds
+
+
+def _basin_hash(phi_arr: np.ndarray, psi_arr: np.ndarray) -> int:
+    q_phi = np.floor((phi_arr + math.pi) * (4.0 / math.pi)).astype(np.int8)
+    q_psi = np.floor((psi_arr + math.pi) * (4.0 / math.pi)).astype(np.int8)
+    return hash((q_phi.tobytes(), q_psi.tobytes()))
+
+
+def _angle_rmsd(p1: np.ndarray, s1: np.ndarray, p2: np.ndarray, s2: np.ndarray) -> float:
+    dp = (p1 - p2 + math.pi) % (2.0 * math.pi) - math.pi
+    ds = (s1 - s2 + math.pi) % (2.0 * math.pi) - math.pi
+    return math.sqrt(float(np.mean(dp * dp + ds * ds)))
+
+
+def _centered_ca(atoms: np.ndarray) -> List[Tuple[float, float, float]]:
+    ca = atoms[:, _IDX_CA]
+    m = ca.mean(axis=0)
+    sh = ca - m
+    return [(round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)) for p in sh]
+
+
+# ---------------------------------------------------------------------------
+# 3D Off-Lattice Pair-Guided Fragment Descent Engine
