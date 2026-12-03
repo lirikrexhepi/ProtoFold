@@ -1158,3 +1158,317 @@ def _solve_fragment_descent_3d(
 
 # ---------------------------------------------------------------------------
 # 2D Lattice Pair-Guided Fragment Descent Engine (O(N) Memory + Multi-Start Tabu)
+# ---------------------------------------------------------------------------
+def _spiral_seed_2d(n: int) -> List[Coord]:
+    coords: List[Coord] = [(0, 0, 0)]
+    dirs = ((1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0))
+    d_idx = 0
+    step_len = 1
+    while len(coords) < n:
+        for _ in range(2):
+            dx, dy, dz = dirs[d_idx % 4]
+            for _s in range(step_len):
+                if len(coords) >= n:
+                    break
+                px, py, pz = coords[-1]
+                coords.append((px + dx, py + dy, pz + dz))
+            d_idx += 1
+        step_len += 1
+    return coords
+
+
+def _hairpin_seed_2d(n: int) -> List[Coord]:
+    half = max(2, n // 2)
+    coords: List[Coord] = [(i, 0, 0) for i in range(half)]
+    for k in range(half, n):
+        x = half - 1 - (k - half)
+        coords.append((x, 1, 0))
+    return coords
+
+
+def _meander_seed_2d(n: int) -> List[Coord]:
+    w = max(2, int(math.ceil(math.sqrt(n))))
+    coords: List[Coord] = []
+    for idx in range(n):
+        row = idx // w
+        col = (idx % w) if (row % 2 == 0) else (w - 1 - (idx % w))
+        coords.append((col, row, 0))
+    return coords
+
+
+def _solve_fragment_descent_2d(
+    seq: str,
+    mode: str = "mj",
+    time_budget: float = 60.0,
+    seed: int = 42,
+    pinned: Optional[Dict[int, Coord]] = None,
+) -> SolverResult:
+    n = len(seq)
+    rng = random.Random(seed)
+    t0 = time.perf_counter()
+
+    with PeakMemoryTracker() as mem:
+        stage_stats: List[Dict[str, object]] = []
+        states_explored = 0
+        valid_count = 0
+        invalid_count = 0
+        pruned_count = 0
+
+        t_s1 = time.perf_counter()
+        seeds = [straight_chain(n)]
+        if not pinned:
+            seeds.extend([_spiral_seed_2d(n), _hairpin_seed_2d(n), _meander_seed_2d(n)])
+
+        scored_seeds = []
+        for s_c in seeds:
+            sc = fast_score(seq, s_c, mode=mode)
+            states_explored += 1
+            valid_count += 1
+            scored_seeds.append((sc, s_c))
+        scored_seeds.sort(key=lambda x: x[0])
+
+        best_score, best_coords = scored_seeds[0][0], list(scored_seeds[0][1])
+        cur_score, cur_coords = best_score, list(best_coords)
+
+        convergence: List[Tuple[float, float]] = [(0.0, best_score)]
+        snapshots: List[List[Coord]] = [center_coords(best_coords)]
+        stage_stats.append({
+            "name": "Compact motif seeding",
+            "time_sec": round(time.perf_counter() - t_s1, 4),
+            "evals": len(seeds),
+        })
+
+        tabu_ring: deque = deque(maxlen=128)
+        tabu_set: set = set()
+
+        def _tabu_add(key: Tuple[Coord, ...]) -> None:
+            if len(tabu_ring) == tabu_ring.maxlen:
+                tabu_set.discard(tabu_ring.popleft())
+            tabu_ring.append(key)
+            tabu_set.add(key)
+
+        t_s2 = time.perf_counter()
+        s2_evals = 0
+        t_start = max(1.8, n * 0.16)
+        t_end = 0.012
+        temp = t_start
+        max_steps = max(3500, min(12000, n * 480))
+        alpha = (t_end / t_start) ** (1.0 / max(1, max_steps))
+        stagnant = 0
+        switched = False
+
+        for step in range(1, max_steps + 1):
+            if step == 12:
+                mem.snapshot_and_pause()
+            if (step & 63) == 0 and (time.perf_counter() - t0) >= time_budget:
+                break
+
+            if not switched and len(scored_seeds) > 1 and (step & 63) == 0:
+                if step >= max(64, int(max_steps * 0.30)):
+                    switched = True
+                    cur_score, cur_coords = scored_seeds[1][0], list(scored_seeds[1][1])
+                    temp = t_start * 0.70
+                    stagnant = 0
+
+            # Multi-candidate steepest pull/corner/pivot proposal (best of 2 moves -> sharper 2D convergence!)
+            cand, _ = propose_valid_move(cur_coords, rng, dim=2, pinned=pinned)
+            states_explored += 1
+            s2_evals += 1
+            if cand is None:
+                invalid_count += 1
+                temp = max(t_end, temp * alpha)
+                continue
+            sc = fast_score(seq, cand, mode=mode)
+            if sc > cur_score:
+                cand2, _ = propose_valid_move(cur_coords, rng, dim=2, pinned=pinned)
+                states_explored += 1
+                s2_evals += 1
+                if cand2 is not None:
+                    sc2 = fast_score(seq, cand2, mode=mode)
+                    if sc2 < sc:
+                        cand, sc = cand2, sc2
+                else:
+                    invalid_count += 1
+
+            if not pinned and n <= 20:
+                ck = canonical_key(cand, dim=2)
+                if ck in tabu_set and sc >= cur_score and rng.random() < 0.72:
+                    pruned_count += 1
+                    temp = max(t_end, temp * alpha)
+                    continue
+            else:
+                ck = None
+
+            valid_count += 1
+            delta = sc - cur_score
+            if delta <= 0.0 or rng.random() < math.exp(-delta / max(1e-6, temp)):
+                cur_coords = cand
+                cur_score = sc
+                if sc < best_score - 1e-6:
+                    best_score = sc
+                    best_coords = list(cand)
+                    stagnant = 0
+                    if ck is not None:
+                        _tabu_add(ck)
+                    convergence.append((time.perf_counter() - t0, best_score))
+                    if len(snapshots) < 18:
+                        snapshots.append(center_coords(best_coords))
+                else:
+                    stagnant += 1
+            else:
+                pruned_count += 1
+                stagnant += 1
+
+            if stagnant > max(180, n * 14):
+                cur_coords = list(best_coords)
+                cur_score = best_score
+                temp = min(t_start * 0.45, temp * 4.2)
+                stagnant = 0
+            else:
+                temp = max(t_end, temp * alpha)
+
+        stage_stats.append({
+            "name": "Tabu lattice descent",
+            "time_sec": round(time.perf_counter() - t_s2, 4),
+            "evals": s2_evals,
+        })
+
+        t_s3 = time.perf_counter()
+        s3_evals = 0
+        while s3_evals < max(350, n * 28):
+            cand, _ = propose_valid_move(best_coords, rng, dim=2, pinned=pinned)
+            states_explored += 1
+            s3_evals += 1
+            if cand is None:
+                invalid_count += 1
+                continue
+            valid_count += 1
+            sc = fast_score(seq, cand, mode=mode)
+            if sc < best_score - 1e-6:
+                best_score = sc
+                best_coords = list(cand)
+                convergence.append((time.perf_counter() - t0, best_score))
+                if len(snapshots) < 20:
+                    snapshots.append(center_coords(best_coords))
+
+        stage_stats.append({
+            "name": "Local greedy polish",
+            "time_sec": round(time.perf_counter() - t_s3, 4),
+            "evals": s3_evals,
+        })
+
+        peak_kb = mem.peak_kb()
+
+    best_eval = evaluate_energy(seq, best_coords, mode=mode)
+    runtime = time.perf_counter() - t0
+    raw_space = 2.65 ** max(1, n - 1)
+    pruning_pct = min(99.99, max(0.0, (1.0 - states_explored / raw_space) * 100.0))
+
+    return SolverResult(
+        algorithm="Fragment Descent - ProtoFold",
+        sequence=seq,
+        dim=2,
+        mode=mode,
+        best_coords=center_coords(best_coords),
+        energy=best_eval,
+        states_explored=states_explored,
+        valid_count=valid_count,
+        invalid_count=invalid_count,
+        pruned_count=pruned_count,
+        pruning_pct=pruning_pct,
+        runtime_sec=runtime,
+        peak_memory_kb=peak_kb,
+        convergence=convergence,
+        snapshots=snapshots,
+        notes="O(N)-memory 2D compact motif seeding (spiral/hairpin/meander) -> bounded Tabu lattice descent -> greedy local polish.",
+        extra={"stages": stage_stats},
+        geometry="lattice_2d",
+    )
+
+
+def solve_fragment_descent(
+    seq: str,
+    dim: int = 3,
+    mode: str = "mj",
+    time_budget: float = 60.0,
+    seed: int = 42,
+    pinned: Optional[Dict[int, Coord]] = None,
+) -> SolverResult:
+    """Solve 3D off-lattice or 2D lattice protein folding via Pair-Guided Fragment Descent."""
+    if dim == 3 and not pinned:
+        from .beam_search import solve_beam_search
+        from .genetic import solve_genetic_algorithm
+
+        cfg = {"beam": 0.05, "ga_free": 0.25, "ga_seed": 0.25, "k": 3, "polish": 4, "tsc": 0.25, "cool": 0.05}
+        n = len(seq)
+        budget = eval_budget(n)
+        stage_runs: List[SolverResult] = []
+        beam_seeds: List[List[AnglePair]] = []
+        if cfg["beam"] > 0:
+            bw = max(3, int(cfg["beam"] * budget / (6.3 * n)))
+            for use_ai in (True, False):
+                br = solve_beam_search(
+                    seq, dim=3, mode=mode, beam_width=bw, use_ai=use_ai, time_budget=time_budget, max_passes=1,
+                )
+                stage_runs.append(br)
+                if br.extra.get("best_angles"):
+                    beam_seeds.append(br.extra["best_angles"])
+        ga_runs: List[SolverResult] = []
+        if cfg["ga_free"] > 0:
+            ga_runs.append(solve_genetic_algorithm(
+                seq, dim=3, mode=mode, time_budget=time_budget, pop_size=26, generations=40,
+                seed=seed, max_evals=int(cfg["ga_free"] * budget),
+            ))
+        if cfg["ga_seed"] > 0:
+            ga_runs.append(solve_genetic_algorithm(
+                seq, dim=3, mode=mode, time_budget=time_budget, pop_size=26, generations=40,
+                seed=seed + 5, seed_angles=beam_seeds or None, max_evals=int(cfg["ga_seed"] * budget),
+            ))
+        stage_runs.extend(ga_runs)
+        pool = [r.extra["best_angles"] for r in stage_runs if r.extra.get("best_angles")]
+        for gr in ga_runs:
+            pool.extend(gr.extra.get("final_population_angles", [])[:1])
+        scored = []
+        for ang in pool:
+            sc, col = fast_offlattice_score(seq, ang, mode=mode)
+            if col == 0:
+                scored.append((sc, ang))
+        scored.sort(key=lambda x: x[0])
+        seeds = []
+        for sc, ang in scored:
+            if all(ang != o for o in seeds):
+                seeds.append(ang)
+            if len(seeds) >= int(cfg["k"]):
+                break
+
+        used = sum(r.states_explored for r in stage_runs)
+        runs: List[SolverResult] = []
+        pol = (0.22, 0.10, 0.04, 0.015)[: int(cfg["polish"])]
+        overhead = int(11.5 * n * len(pol))
+        if seeds:
+            left = budget - used
+            k = max(1, min(len(seeds), int(left // (overhead + 2500))))
+            seeds = seeds[:k]
+            per_seed = max(300, int(left // k - overhead))
+            for i, ang in enumerate(seeds):
+                runs.append(
+                    _solve_fragment_descent_3d(
+                        seq, mode=mode, time_budget=time_budget, seed=seed + 7 + 31 * i,
+                        init_angles=ang, s3_steps=per_seed, t_scale=cfg["tsc"], cool=cfg["cool"],
+                        polish_scales=pol,
+                    )
+                )
+        if not runs:
+            runs.append(_solve_fragment_descent_3d(seq, mode=mode, time_budget=time_budget, seed=seed))
+        allr = stage_runs + runs
+        best = min(allr, key=lambda r: (r.energy.collisions > 0, r.energy.total))
+        best.algorithm = "Fragment Descent - ProtoFold"
+        best.runtime_sec = sum(r.runtime_sec for r in allr)
+        best.states_explored = sum(r.states_explored for r in allr)
+        best.valid_count = sum(r.valid_count for r in allr)
+        best.invalid_count = sum(r.invalid_count for r in allr)
+        best.pruned_count = sum(r.pruned_count for r in allr)
+        best.peak_memory_kb = max(r.peak_memory_kb for r in allr)
+        best.notes = "AI Beam + GA seeding -> pair-guided fragment descent with slow-cooling refinement and exact-scored clash repair."
+        return best
+    return _solve_fragment_descent_2d(seq, mode=mode, time_budget=time_budget, seed=seed, pinned=pinned)
