@@ -1113,6 +1113,42 @@ def _solve_fragment_descent_3d(
             "evals": s4_evals,
         })
 
+        # Exact-force-field verification: the lean scorer is fast but can miss rare
+        # side-chain clashes. If the final fold clashes under the shared force field,
+        # repair it with exact-scored greedy tweaks before returning.
+        final_angles: List[AnglePair] = [(float(best_phi[i]), float(best_psi[i])) for i in range(n)]
+        exact_sc, exact_col = fast_offlattice_score(seq, final_angles, mode=mode)
+        if exact_col > 0:
+            for _pass in range(2):
+                repaired = False
+                for k in range(n):
+                    axes = (1,) if seq[k] == "P" else (0, 1)
+                    for ax in axes:
+                        for sign in (1.0, -1.0):
+                            trial = list(final_angles)
+                            d_ang = sign * (0.18 if _pass == 0 else 0.06)
+                            if ax == 0:
+                                trial[k] = (wrap_angle(trial[k][0] + d_ang), trial[k][1])
+                            else:
+                                trial[k] = (trial[k][0], wrap_angle(trial[k][1] + d_ang))
+                            states_explored += 1
+                            sc2, col2 = fast_offlattice_score(seq, trial, mode=mode)
+                            if col2 == 0 and sc2 < exact_sc - 1e-4:
+                                final_angles = trial
+                                exact_sc = sc2
+                                exact_col = 0
+                                repaired = True
+                                break
+                        if repaired:
+                            break
+                    if repaired:
+                        break
+                if not repaired:
+                    break
+            if exact_col == 0:
+                for i in range(n):
+                    best_phi[i] = final_angles[i][0]
+                    best_psi[i] = final_angles[i][1]
 
         peak_kb = mem.peak_kb()
 
