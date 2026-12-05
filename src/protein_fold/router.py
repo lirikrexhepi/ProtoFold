@@ -31,7 +31,7 @@ def choose_strategy(seq: str, dim: int = 3) -> StrategyPlan:
     charged = prof["charge_ratio"]
 
     # 1. Exact threshold: Branch & Bound proves global optimum in milliseconds
-    exact_limit = 10 if dim == 2 else 6
+    exact_limit = 11 if dim == 2 else 7
     if n <= exact_limit:
         return StrategyPlan(
             strategy_id="bnb",
@@ -118,3 +118,22 @@ def solve_by_id(
     raise ValueError(f"Unknown strategy_id: {strategy_id}")
 
 
+def compare_all_algorithms(
+    seq: str,
+    dim: int = 3,
+    mode: str = "mj",
+    time_budget: float = 60.0,
+) -> List[SolverResult]:
+    """Run all solvers on the same sequence and force field for side-by-side comparison."""
+    results: List[SolverResult] = []
+    if len(seq) <= 13:
+        results.append(solve_branch_and_bound(seq, dim=dim, mode=mode, time_budget=time_budget))
+    if len(seq) <= 18:
+        results.append(solve_astar(seq, dim=dim, mode=mode, use_ai=False, time_budget=time_budget))
+    results.append(solve_simulated_annealing(seq, dim=dim, mode=mode, time_budget=time_budget))
+    results.append(solve_genetic_algorithm(seq, dim=dim, mode=mode, time_budget=time_budget))
+    results.append(solve_beam_search(seq, dim=dim, mode=mode, beam_width=36, use_ai=False, time_budget=time_budget))
+    results.append(solve_beam_search(seq, dim=dim, mode=mode, beam_width=36, use_ai=True, time_budget=time_budget))
+    results.append(solve_hybrid(seq, dim=dim, mode=mode, time_budget=time_budget))
+    results.append(solve_fragment_descent(seq, dim=dim, mode=mode, time_budget=time_budget))
+    return results
