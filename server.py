@@ -294,6 +294,55 @@ class StudioHandler(SimpleHTTPRequestHandler):
                 self._send_json(payload)
                 return
 
+            if self.path == "/api/compare":
+                results = compare_all_algorithms(seq, dim=dim, mode=mode, time_budget=budget)
+                results.sort(key=lambda r: r.energy.total)
+                packed = []
+                new_row = None
+                best_base = None
+                for r in results:
+                    d = r.to_dict()
+                    is_new = "Fragment Descent" in r.algorithm
+                    d["is_new"] = is_new
+                    d["category"] = "Fragment Descent" if is_new else "Baseline"
+                    d["hbond_count"] = len(r.hbonds)
+                    d["contact_count"] = sum(1 for c in r.energy.contacts if c[2] < 0)
+                    packed.append(d)
+                    if is_new:
+                        new_row = d
+                    elif best_base is None:
+                        best_base = d
+
+                summary: Dict[str, Any] = {}
+                if new_row and best_base:
+                    e_diff = round(best_base["energy"]["total"] - new_row["energy"]["total"], 2)
+                    summary = {
+                        "new_algo_name": new_row["algorithm"],
+                        "new_energy": new_row["energy"]["total"],
+                        "baseline_best_energy": best_base["energy"]["total"],
+                        "baseline_best_name": best_base["algorithm"],
+                        "energy_gain": e_diff,
+                        "speedup_vs_best": round(best_base["runtime_sec"] / max(1e-4, new_row["runtime_sec"]), 2),
+                        "memory_reduction_pct": round(
+                            (1.0 - new_row["peak_memory_kb"] / max(1e-4, best_base["peak_memory_kb"])) * 100.0, 1
+                        ),
+                        "new_time_sec": new_row["runtime_sec"],
+                        "baseline_best_time_sec": best_base["runtime_sec"],
+                        "new_memory_kb": new_row["peak_memory_kb"],
+                        "baseline_best_memory_kb": best_base["peak_memory_kb"],
+                        "new_plddt": (new_row.get("quality") or {}).get("mean_plddt"),
+                    }
+
+                self._send_json({
+                    "sequence": seq,
+                    "dim": dim,
+                    "mode": mode,
+                    "target_energy": _estimate_target_energy(seq, dim=dim, mode=mode),
+                    "summary": summary,
+                    "results": packed,
+                })
+                return
+
             if self.path == "/api/export_pdb":
                 backbone = data.get("backbone") or []
                 coords = data.get("coords") or []
