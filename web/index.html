@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProtoFold</title>
+  <style>
+    :root {
+      --bg: #f7f8fa;
+      --fg-muted: #767d89;
+      --fg-strong: #1e232c;
+      --pill-bg: rgba(18, 20, 26, 0.72);
+      --pill-border: rgba(255, 255, 255, 0.11);
+      --pill-active: rgba(255, 255, 255, 0.22);
+      --pill-hover: rgba(255, 255, 255, 0.14);
+      --pill-solid: rgba(12, 14, 18, 0.88);
+      --shadow-glass: 0 10px 30px rgba(10, 14, 24, 0.14);
+      --accent: #4d8eff;
+      --accent-green: #38c982;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #111317;
+      --fg-muted: #8b94a4;
+      --fg-strong: #f0f3f8;
+      --pill-bg: rgba(26, 29, 36, 0.78);
+      --pill-border: rgba(255, 255, 255, 0.10);
+      --pill-active: rgba(255, 255, 255, 0.18);
+      --pill-hover: rgba(255, 255, 255, 0.11);
+      --pill-solid: rgba(255, 255, 255, 0.18);
+      --shadow-glass: 0 14px 36px rgba(0, 0, 0, 0.42);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .studio {
+      position: relative;
+      width: 100vw;
+      height: 100dvh;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    /* Full-bleed 3D WebGL viewport + 2D fallback canvas */
+    #viewport3d, #canvas2d {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #viewport3d { cursor: grab; z-index: 1; }
+    #canvas2d { cursor: grab; z-index: 2; display: none; }
+
+    /* Shared Cohesive Frosted-Glass Surfaces */
+    .glass-pill {
+      background: var(--pill-bg);
+      border: 1px solid var(--pill-border);
+      box-shadow: var(--shadow-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-radius: 9999px;
+    }
+
+    .glass-panel {
+      background: var(--pill-bg);
+      border: 1px solid var(--pill-border);
+      box-shadow: var(--shadow-glass);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-radius: 18px;
+    }
+
+    /* Top-Center: Interactive Residue Strip */
+    .top-sequence {
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: min(680px, calc(100vw - 440px));
+      padding: 6px 12px;
+      border-radius: 14px;
+      text-align: center;
+      max-height: 78px;
+      overflow-y: auto;
+      scrollbar-width: none;
+      z-index: 18;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 2px;
+      background: transparent;
+    }
+    .top-sequence::-webkit-scrollbar { display: none; }
+
+    .top-sequence.empty {
+      font-size: 13px;
+      color: var(--fg-muted);
+      letter-spacing: 0.02em;
+      padding: 8px 16px;
+    }
+
+    .res-chip {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 21px;
+      padding: 2px 4px 3px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 110ms ease, transform 80ms ease;
+      position: relative;
+    }
+    .res-chip:hover, .res-chip.active {
+      background: rgba(77, 142, 255, 0.22);
+      transform: translateY(-1px);
+    }
+    .res-chip .r-num {
+      font-size: 8.5px;
+      line-height: 10px;
+      color: var(--fg-muted);
+      font-family: var(--font-mono);
+    }
+    .res-chip .r-aa {
+      font-size: 12.5px;
+      line-height: 15px;
+      font-weight: 600;
+      color: var(--fg-strong);
+    }
+    .res-chip .r-ss {
+      width: 11px;
+      height: 2.5px;
+      border-radius: 2px;
+      margin-top: 2px;
+      background: transparent;
+    }
+    .res-chip .r-ss.ss-H { background: #e05c72; }
+    .res-chip .r-ss.ss-E { background: #4c8bf5; }
+    .res-chip .r-ss.ss-C { background: rgba(140, 152, 168, 0.45); }
+
+    /* Top-Left: Cohesive Frosted-Glass 3D Navigation Triad & View Presets */
+    .nav-hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      z-index: 22;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      width: 108px;
+    }
+
+    .gizmo-card {
+      padding: 8px 8px 9px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    #gizmoCanvas {
+      width: 80px;
+      height: 80px;
+      display: block;
+      cursor: pointer;
+    }
+
+    .nav-presets {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 4px;
+      width: 100%;
+    }
+
+    .nav-btn {
+      border: none;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.10);
+      color: rgba(255, 255, 255, 0.84);
+      font-family: var(--font-sans);
+      font-size: 10.5px;
+      font-weight: 500;
+      height: 23px;
+      cursor: pointer;
+      transition: background 110ms ease, color 110ms ease;
+    }
+    .nav-btn:hover { background: rgba(255, 255, 255, 0.22); color: #ffffff; }
+    .nav-btn.active { background: #ffffff; color: #12141a; font-weight: 600; }
+
+    .nav-grid-btn {
+      width: 100%;
+      grid-column: 1 / -1;
+      height: 22px;
+      font-size: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+    }
+
+    /* Bottom-Left: Uniformly Aligned 220px Glass Pills */
+    .bottom-left {
+      position: absolute;
+      left: 16px;
+      bottom: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      z-index: 22;
+    }
+
+    .seg-pill {
+      width: 220px;
+      height: 44px;
+      padding: 3px;
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .seg-opt {
+      flex: 1;
+      height: 36px;
+      border-radius: 9999px;
+      border: none;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.68);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      transition: background 130ms ease, color 130ms ease;
+      white-space: nowrap;
+      padding: 0 4px;
+    }
+    .seg-opt:hover { color: #ffffff; background: rgba(255, 255, 255, 0.08); }
+    .seg-opt.active {
+      background: var(--pill-active);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    /* Bottom-Center: Paper Keyboard Dock (Responsive so it NEVER collides with sides) */
+    .kb-dock {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      bottom: 0;
+      width: min(720px, calc(100vw - 640px));
+      min-width: 440px;
+      height: 126px;
+      border-radius: 16px 16px 0 0;
+      background: var(--pill-bg);
+      border: 1px solid var(--pill-border);
+      border-bottom: none;
+      box-shadow: var(--shadow-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      padding: 12px 13px 10px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 20;
+    }
+
+    .kb-keys {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kb-row {
+      display: grid;
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      gap: 5px;
+      justify-items: center;
+    }
+
+    .aa-pill {
+      width: 100%;
+      max-width: 60px;
+      height: 46px;
+      border-radius: 9999px;
+      border: none;
+      background: rgba(0, 0, 0, 0.36);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 1px;
+      transition: background 110ms ease, transform 80ms ease;
+    }
+    .aa-pill:hover { background: rgba(255, 255, 255, 0.20); }
+    .aa-pill:active { transform: scale(0.95); }
+    .aa-pill .c1 { font-size: 14.5px; line-height: 17px; font-weight: 600; color: #ffffff; }
+    .aa-pill .c3 { font-size: 10.5px; line-height: 12px; color: rgba(255, 255, 255, 0.56); text-transform: lowercase; }
+
+    .kb-divider {
+      width: 1px;
+      height: 92px;
+      background: rgba(255, 255, 255, 0.18);
+      flex-shrink: 0;
+    }
+
+    .kb-side-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .kb-action-btn {
+      width: 84px;
+      height: 46px;
+      border-radius: 9999px;
+      border: none;
+      background: rgba(0, 0, 0, 0.36);
+      color: #ffffff;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background 110ms ease, transform 80ms ease;
+    }
+    .kb-action-btn:hover { background: rgba(255, 255, 255, 0.20); }
+    .kb-action-btn:active { transform: scale(0.96); }
+
+    /* Right Stack: Strictly bounded above Bottom-Right Controls (ZERO overlap guaranteed!) */
+    .right-stack {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      width: 284px;
+      max-height: calc(100dvh - 86px);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 22;
+      transition: opacity 150ms ease, transform 150ms ease;
+    }
+
+    .right-stack.hidden {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(14px);
+    }
+
+    .sidebar {
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      color: #ffffff;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+    }
+
+    .sb-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .sb-score {
+      font-family: var(--font-mono);
+      font-size: 25px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sb-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+      white-space: nowrap;
+    }
+
+    .sb-algo-sub {
+      margin-top: 2px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.82);
+    }
+
+    .sb-explain {
+      margin-top: 3px;
+      font-size: 11px;
+      line-height: 1.4;
+      color: rgba(255, 255, 255, 0.62);
+    }
+
+    .target-bar-wrap {
+      margin-top: 7px;
+      height: 4px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.15);
+      overflow: hidden;
+    }
+
+    .target-bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #5da0ff, #5ce0a8);
+      transition: width 140ms ease;
+    }
+
+    .sb-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 9px 12px;
+      padding: 10px 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .sb-val {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      color: #ffffff;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sb-lbl {
+      display: block;
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.56);
+      margin-top: 1px;
+    }
+
+    /* Clean Inspector Tabs (Folds | Physics | Stages) */
+    .sb-tabs {
+      display: flex;
+      gap: 3px;
+      padding: 3px;
+      border-radius: 9999px;
+      background: rgba(0, 0, 0, 0.26);
+    }
+
+    .sb-tab {
+      flex: 1;
+      border: none;
+      border-radius: 9999px;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.65);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      height: 26px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .sb-tab:hover { color: #ffffff; }
+    .sb-tab.active {
+      background: rgba(255, 255, 255, 0.20);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .sb-pane { display: none; flex-direction: column; gap: 6px; }
+    .sb-pane.active { display: flex; }
+
+    .top5-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .top5-row {
+      width: 100%;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      padding: 6px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: rgba(255, 255, 255, 0.78);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease;
+    }
+    .top5-row:hover { background: rgba(255, 255, 255, 0.10); color: #ffffff; }
+    .top5-row.active {
+      background: rgba(255, 255, 255, 0.18);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .top5-left { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .top5-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: rgba(255, 255, 255, 0.72);
+      flex-shrink: 0;
+    }
+
+    .qual-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding-top: 3px;
+    }
+    .q-chip {
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      padding: 2px 7px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.10);
+      color: rgba(255, 255, 255, 0.85);
+    }
+
+    /* Physics Breakdown & Execution Stages Bars */
+    .metric-bar-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .metric-bar-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.82);
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-bar-head .m-val {
+      font-family: var(--font-mono);
+      color: rgba(255, 255, 255, 0.92);
+    }
+    .metric-bar-track {
+      height: 3.5px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.12);
+      overflow: hidden;
+    }
+    .metric-bar-fill {
+      height: 100%;
+      border-radius: 9999px;
+      background: #6da8ff;
+    }
+    .metric-bar-fill.good { background: #48d597; }
+    .metric-bar-fill.warn { background: #f2b738; }
+
+    .sb-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      padding-top: 2px;
+    }
+
+    .top5-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      margin-right: 6px;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+    }
+
+    .cmp-hint {
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.62);
+      padding: 2px 4px 4px;
+      line-height: 1.35;
+    }
+
+    .sb-mini-btn {
+      flex: 1;
+      border: none;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #ffffff;
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      height: 28px;
+      cursor: pointer;
+      transition: background 110ms ease, color 110ms ease;
+    }
+    .sb-mini-btn:hover { background: rgba(255, 255, 255, 0.22); }
+    .sb-mini-btn.active { background: #ffffff; color: #12141a; font-weight: 600; }
+
+    /* Atom Legend Card (only visible when Atoms or Both is selected!) */
+    .legend-card {
+      padding: 10px 14px;
+      display: none;
+      grid-template-columns: repeat(3, auto);
+      justify-content: space-between;
+      gap: 6px 8px;
+      color: rgba(255, 255, 255, 0.86);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .legend-card.visible { display: grid; }
+    .dot-lbl { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .cdot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+
+    /* Bottom-Right Controls (Fixed elevation, ZERO overlap with Right Stack!) */
+    .bottom-right {
+      position: absolute;
+      right: 16px;
+      bottom: 14px;
+      display: flex;
+      align-items: center;
+      z-index: 35;
+    }
+
+    .ctrl-row-pill {
+      height: 48px;
+      padding: 3px;
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .icon-btn {
+      height: 40px;
+      padding: 0 11px;
+      border-radius: 9999px;
+      border: none;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.85);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background 120ms ease, color 120ms ease, transform 80ms ease;
+      white-space: nowrap;
+    }
+    .icon-btn.sq { width: 40px; padding: 0; }
+    .icon-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
+    .icon-btn.solid {
+      background: #ffffff;
+      color: #11141b;
+      font-weight: 600;
+      padding: 0 15px;
+    }
+    .icon-btn.solid:hover { background: #e8ecf4; }
+
+    /* Elevated Solver Picker Popover (High Z-Index, Solid Translucent Glass, Auto-Closes!) */
+    .solver-popover {
+      position: fixed;
+      right: 16px;
+      bottom: 70px;
+      width: 236px;
+      border-radius: 16px;
+      background: rgba(18, 20, 26, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      padding: 6px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      z-index: 55;
+    }
+    .solver-popover.open { display: flex; }
+
+    .solver-opt {
+      width: 100%;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      padding: 8px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      text-align: left;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.86);
+      transition: background 100ms ease, color 100ms ease;
+    }
+    .solver-opt:hover { background: rgba(255, 255, 255, 0.10); color: #ffffff; }
+    .solver-opt.active { background: rgba(255, 255, 255, 0.18); color: #ffffff; font-weight: 600; }
+
+    /* Floating Residue Hover Pill */
+    .hover-pill {
+      position: fixed;
+      pointer-events: none;
+      padding: 6px 12px;
+      border-radius: 9999px;
+      background: rgba(14, 16, 22, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      display: none;
+      z-index: 60;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+
+    .lucide {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    .seg-opt .lucide { width: 14px; height: 14px; }
+  </style>
+</head>
+<body>
+  <div class="studio">
+    <!-- True Three.js WebGL Mol* Viewport -->
+    <div id="viewport3d"></div>
+    <!-- 2D Lattice Canvas -->
+    <canvas id="canvas2d"></canvas>
+
+    <!-- Top-Center: Interactive Residue Strip -->
+    <div class="top-sequence empty" id="seqDisplay">Write amino acids below or press Shuffle to load a protein</div>
+    <div class="hover-pill" id="hoverPill"></div>
+
+    <!-- Top-Left: Cohesive Frosted-Glass 3D Navigation Triad -->
+    <div class="nav-hud" id="navHud">
+      <div class="gizmo-card glass-panel">
+        <canvas id="gizmoCanvas" width="160" height="160" title="Click X / Y / Z axis to snap camera"></canvas>
+        <div class="nav-presets">
+          <button class="nav-btn" data-view="front" title="Front view (+Z)">Front</button>
+          <button class="nav-btn" data-view="top" title="Top view (+Y)">Top</button>
+          <button class="nav-btn" data-view="side" title="Side view (+X)">Side</button>
+          <button class="nav-btn" data-view="fit" title="Fit protein & reset zoom/pan">Fit</button>
+          <button class="nav-btn nav-grid-btn active" id="gridToggleBtn" title="Toggle 3D floor reference grid">Floor Grid</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom-Left: Uniformly Aligned 220px Glass Pills -->
+    <div class="bottom-left">
+      <div class="seg-pill glass-pill" id="stylePill" role="group" aria-label="3D Style">
+        <button class="seg-opt" data-style="atoms" title="3D CPK Ball-and-Stick">
+          <i data-lucide="atom"></i><span>Atoms</span>
+        </button>
+        <button class="seg-opt active" data-style="ribbon" title="3D Secondary Structure Ribbon">
+          <i data-lucide="waves"></i><span>Ribbon</span>
+        </button>
+      </div>
+      <div class="seg-pill glass-pill" role="group" aria-label="Force Field">
+        <button class="seg-opt active" data-mode="mj" title="Full 20-AA Miyazawa-Jernigan + H-bonds + electrostatics + solvation">
+          <i data-lucide="flask-conical"></i><span>Full Physics</span>
+        </button>
+        <button class="seg-opt" data-mode="hp" title="Hydrophobic-Polar (HP) model">
+          <i data-lucide="droplet"></i><span>Simple HP</span>
+        </button>
+      </div>
+      <div class="seg-pill glass-pill" role="group" aria-label="Dimensions">
+        <button class="seg-opt" data-dim="2">
+          <i data-lucide="grid-2x2"></i><span>2D</span>
+        </button>
+        <button class="seg-opt active" data-dim="3">
+          <i data-lucide="box"></i><span>3D</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Bottom-Center: Paper Amino Acid Keyboard Dock -->
+    <section class="kb-dock" aria-label="Amino Acid Keyboard">
+      <div class="kb-keys">
+        <div class="kb-row" id="kbRow1"></div>
+        <div class="kb-row" id="kbRow2"></div>
+      </div>
+      <div class="kb-divider" aria-hidden="true"></div>
+      <div class="kb-side-actions">
+        <button class="kb-action-btn" id="bkspBtn" title="Delete last residue">
+          <i data-lucide="delete"></i><span>Del</span>
+        </button>
+        <button class="kb-action-btn" id="clearBtn" title="Clear sequence">
+          <i data-lucide="trash-2"></i><span>Clear</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Right Stack: Results Inspector + Conditional Atom Legend -->
+    <div class="right-stack" id="rightStack">
+      <aside class="sidebar glass-panel" id="resultsCard" style="display:none">
+        <div>
+          <div class="sb-head">
+            <span class="sb-score" id="sbScore">—</span>
+            <span class="sb-badge" id="sbBadge">Energy</span>
+          </div>
+          <div class="sb-algo-sub" id="sbAlgoName">Fragment Descent - ProtoFold</div>
+          <p class="sb-explain" id="sbExplain">Estimated target: —</p>
+          <div class="target-bar-wrap"><div class="target-bar-fill" id="targetBarFill"></div></div>
+        </div>
+
+        <div class="sb-grid">
+          <div><span class="sb-val" id="sbTime">0.00s</span><span class="sb-lbl">Time</span></div>
+          <div><span class="sb-val" id="sbMem">0 KB</span><span class="sb-lbl">Peak RAM</span></div>
+          <div><span class="sb-val" id="sbHBonds">0</span><span class="sb-lbl" id="sbHBondsLbl">H-Bonds</span></div>
+          <div><span class="sb-val" id="sbPlddt">—</span><span class="sb-lbl" id="sbPlddtLbl">Confidence</span></div>
+        </div>
+
+        <div class="sb-tabs" role="tablist">
+          <button class="sb-tab active" data-tab="folds">Top Folds</button>
+          <button class="sb-tab" data-tab="physics">Physics</button>
+          <button class="sb-tab" data-tab="stages">Stages</button>
+        </div>
+
+        <div class="sb-pane active" id="paneFolds">
+          <div class="top5-list" id="top5List"></div>
+          <div class="qual-strip" id="qualStrip"></div>
+        </div>
+
+        <div class="sb-pane" id="panePhysics">
+          <div id="physicsList" style="display:flex;flex-direction:column;gap:7px"></div>
+        </div>
+
+        <div class="sb-pane" id="paneStages">
+          <div id="stageList" style="display:flex;flex-direction:column;gap:8px"></div>
+        </div>
+
+        <div class="sb-actions">
+          <button class="sb-mini-btn" id="compareBtn" title="Compare all algorithms on this sequence">Compare</button>
+          <button class="sb-mini-btn" id="hbondsToggleBtn" title="Show 3D backbone H-bonds">H-bonds</button>
+          <button class="sb-mini-btn" id="disulfideToggleBtn" title="Show Cys-Cys disulfide bridges">Disulfides</button>
+          <button class="sb-mini-btn" id="exportPdbBtn" title="Export RCSB PDB with HELIX/SHEET & pLDDT">PDB</button>
+        </div>
+      </aside>
+
+      <div class="legend-card glass-panel" id="atomLegend">
+        <span class="dot-lbl"><i class="cdot" style="background:#3a3d45"></i>C</span>
+        <span class="dot-lbl"><i class="cdot" style="background:#2f63eb"></i>N</span>
+        <span class="dot-lbl"><i class="cdot" style="background:#e33d32"></i>O</span>
+        <span class="dot-lbl"><i class="cdot" style="background:#e5b822"></i>S</span>
+        <span class="dot-lbl"><i class="cdot" style="background:#e6eaf0"></i>H</span>
+      </div>
+    </div>
+
+    <!-- Bottom-Right Controls -->
+    <div class="bottom-right">
+      <div class="ctrl-row-pill glass-pill">
+        <button class="icon-btn sq" id="infoToggleBtn" title="Toggle results inspector">
+          <i data-lucide="info"></i>
+        </button>
+        <button class="icon-btn sq" id="themeToggleBtn" title="Switch Light / Dark Studio canvas">
+          <i data-lucide="moon" id="themeIcon"></i>
+        </button>
+        <button class="icon-btn sq" id="sampleBtn" title="Cycle benchmark protein presets">
+          <i data-lucide="shuffle"></i>
+        </button>
+        <button class="icon-btn" id="solverBtn" title="Choose folding algorithm">
+          <i data-lucide="sliders-horizontal"></i>
+          <span id="solverLabel">Auto</span>
+        </button>
+        <button class="icon-btn solid" id="runBtn" title="Run protein folding (Enter)">
+          <i data-lucide="play"></i>
+          <span id="runLabel">Run</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Elevated Solver Picker Popover -->
+    <div class="solver-popover" id="solverDrawer">
+      <button class="solver-opt active" data-strat="auto" data-short="Auto">Auto</button>
+      <button class="solver-opt" data-strat="fragment_descent" data-short="ProtoFold">Fragment Descent - ProtoFold</button>
+      <button class="solver-opt" data-strat="bnb" data-short="Branch & Bound">Branch &amp; Bound</button>
+      <button class="solver-opt" data-strat="astar" data-short="A* Search">A* Search</button>
+      <button class="solver-opt" data-strat="beam_ai" data-short="AI Beam">AI Beam Search</button>
+      <button class="solver-opt" data-strat="sa" data-short="Cooling (SA)">Simulated Annealing</button>
+      <button class="solver-opt" data-strat="ga" data-short="Genetic">Genetic Algorithm</button>
+      <button class="solver-opt" data-strat="hybrid" data-short="Hybrid">Hybrid (GA + Beam + SA)</button>
+    </div>
+  </div>
+
+  <script>
+    console.log('protofold init');
+  </script>
+</body>
+</html>
