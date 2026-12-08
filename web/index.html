@@ -1818,6 +1818,159 @@
       viewer.setShowGrid(state.showGrid);
     };
 
+    // Theme Toggle (Light Studio <-> Dark Studio)
+    document.getElementById("themeToggleBtn").onclick = () => {
+      state.theme = state.theme === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", state.theme);
+      const iconEl = document.getElementById("themeIcon");
+      if (iconEl) iconEl.innerHTML = LUCIDE_SVG[state.theme === "dark" ? "sun" : "moon"];
+      viewer.setTheme(state.theme);
+      if (state.dim === 2) draw2DSchematic();
+    };
+
+    document.getElementById("infoToggleBtn").onclick = () => {
+      document.getElementById("rightStack").classList.toggle("hidden");
+      updateSidebarOffset();
+      if (state.dim === 2) draw2DSchematic();
+    };
+
+    // Solver Popover (closes cleanly on outside click or Escape!)
+    const solverBtn = document.getElementById("solverBtn");
+    const solverDrawer = document.getElementById("solverDrawer");
+    solverBtn.onclick = (e) => {
+      e.stopPropagation();
+      solverDrawer.classList.toggle("open");
+    };
+    document.addEventListener("click", (e) => {
+      if (solverDrawer.classList.contains("open") && !solverDrawer.contains(e.target) && !solverBtn.contains(e.target)) {
+        solverDrawer.classList.remove("open");
+      }
+    });
+    solverDrawer.querySelectorAll("[data-strat]").forEach(btn => {
+      btn.onclick = () => {
+        solverDrawer.querySelectorAll("[data-strat]").forEach(x => x.classList.remove("active"));
+        btn.classList.add("active");
+        state.strategy = btn.dataset.strat;
+        document.getElementById("solverLabel").textContent = btn.dataset.short || btn.textContent.trim();
+        solverDrawer.classList.remove("open");
+      };
+    });
+
+    document.getElementById("runBtn").onclick = runFold;
+
+    document.getElementById("sampleBtn").onclick = () => {
+      if (!state.presets.length) return;
+      cancelAnimationFrame(state.animRaf);
+      state.presetIdx = (state.presetIdx + 1) % state.presets.length;
+      state.sequence = state.presets[state.presetIdx].seq;
+      clearResultsUI();
+      setUnfoldedCoords();
+      syncSeq();
+      renderStage(true);
+    };
+
+    document.getElementById("bkspBtn").onclick = () => {
+      if (state.sequence.length > 0) {
+        cancelAnimationFrame(state.animRaf);
+        state.sequence = state.sequence.slice(0, -1);
+        clearResultsUI();
+        setUnfoldedCoords();
+        syncSeq();
+        renderStage(true);
+      }
+    };
+
+    document.getElementById("clearBtn").onclick = () => {
+      cancelAnimationFrame(state.animRaf);
+      state.sequence = "";
+      state.displayCoords = [];
+      clearResultsUI();
+      syncSeq();
+      renderStage(false);
+    };
+
+    document.getElementById("hbondsToggleBtn").onclick = (e) => {
+      state.showHBonds = !state.showHBonds;
+      e.currentTarget.classList.toggle("active", state.showHBonds);
+      viewer.updateDisplayOptions({ showHBonds: state.showHBonds });
+    };
+    document.getElementById("disulfideToggleBtn").onclick = (e) => {
+      state.showDisulfides = !state.showDisulfides;
+      e.currentTarget.classList.toggle("active", state.showDisulfides);
+      viewer.updateDisplayOptions({ showDisulfides: state.showDisulfides });
+    };
+    document.getElementById("exportPdbBtn").onclick = async () => {
+      if (!state.sequence || !state.displayCoords.length) return;
+      const res = await fetch("/api/export_pdb", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sequence: state.sequence,
+          backbone: state.currentBackbone,
+          coords: state.displayCoords,
+          secondary_structure: state.currentSS,
+        }),
+      });
+      const data = await res.json();
+      if (!data.pdb) return;
+      const blob = new Blob([data.pdb], { type: "chemical/x-pdb" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = data.filename || "protein_fold.pdb";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    };
+
+    window.addEventListener("resize", () => {
+      viewer.resize();
+      if (state.dim === 2) {
+        resize2D();
+        draw2DSchematic();
+      }
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        solverDrawer.classList.remove("open");
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Backspace") {
+        e.preventDefault();
+        document.getElementById("bkspBtn").click();
+      } else if (e.key === "Enter") {
+        runFold();
+      } else if (e.key.length === 1) {
+        const up = e.key.toUpperCase();
+        if (state.aaMap[up]) appendAA(up);
+      }
+    });
+
+    // Bootstrap metadata & amino acid keyboard
+    async function initMeta() {
+      const res = await fetch("/api/meta");
+      const data = await res.json();
+      state.presets = data.presets || [];
+      data.amino_acids.forEach(aa => { state.aaMap[aa.code] = aa; });
+
+      const r1 = document.getElementById("kbRow1");
+      const r2 = document.getElementById("kbRow2");
+      r1.innerHTML = "";
+      r2.innerHTML = "";
+      data.amino_acids.forEach((aa, idx) => {
+        const btn = document.createElement("button");
+        btn.className = "aa-pill";
+        btn.title = `${aa.name} (${aa.code})`;
+        btn.innerHTML = `<span class="c1">${aa.code}</span><span class="c3">${aa.short.toLowerCase()}</span>`;
+        btn.onclick = () => appendAA(aa.code);
+        (idx < 10 ? r1 : r2).appendChild(btn);
+      });
+
+      updateDimUI();
+      syncSeq();
+    }
+
+    initMeta();
   </script>
 </body>
 </html>
