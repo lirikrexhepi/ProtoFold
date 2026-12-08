@@ -719,3 +719,636 @@ export function alignStructureToRef(refCoords, mobCoords, mobBackbone) {
 
   return { coords: alignedCoords, backbone: alignedBB, rmsd };
 }
+
+export class ProteinViewer3D {
+  constructor(container, callbacks = {}) {
+    this.container = container;
+    this.callbacks = callbacks; // { onHover(resIdx, clientX, clientY), onCameraChange(yaw, pitch) }
+
+    this.theme = "light";
+    this.showGrid = true;
+    this.colorMode = "rainbow";
+    this.viewStyle = "ribbon";
+    this.showHBonds = false;
+    this.showDisulfides = false;
+    this.sidebarOffsetPx = 0;
+
+    // Camera spherical orbit state (ZERO autozoom when orbiting!)
+    this.yaw = 0.55;
+    this.pitch = 0.28;
+    this.targetYaw = 0.55;
+    this.targetPitch = 0.28;
+    this.distance = 32;
+    this.targetDistance = 32;
+    this.panTarget = new THREE.Vector3(0, 0, 0);
+    this.targetPan = new THREE.Vector3(0, 0, 0);
+
+    this.proteinRadius = 10;
+    this.currentData = null; // { coords, backbone, seq, hbonds }
+    this.compareItems = null; // [{ coords, backbone, seq, colorHex, isPrimary, rankIdx }]
+    this.compareMeshes = []; // [{ mesh, rankIdx, isPrimary, baseOpacity }]
+    this.hoveredCompareIdx = null;
+    this.hoverResIdx = null;
+    this.cartoonSampleResIdx = [];
+    this.atomMeta = [];
+
+    this._initScene();
+    this._initInput();
+    this._startLoop();
+  }
+
+  _initScene() {
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xf7f8fa);
+
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.camera = new THREE.PerspectiveCamera(36, w / h, 0.1, 1000);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: false,
+      powerPreference: "high-performance",
+      preserveDrawingBuffer: true,
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(w, h);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.domElement.style.display = "block";
+    this.renderer.domElement.style.width = "100%";
+    this.renderer.domElement.style.height = "100%";
+    this.container.appendChild(this.renderer.domElement);
+
+    // Camera-attached 3-point + rim molecular studio lighting rig (always crisp from any angle!)
+    this.hemiLight = new THREE.HemisphereLight(0xf2f6ff, 0x2c3240, 0.62);
+    this.scene.add(this.hemiLight);
+
+    this.keyLight = new THREE.DirectionalLight(0xffffff, 1.38);
+    this.keyLight.position.set(-14, 22, 20);
+    this.camera.add(this.keyLight);
+
+    this.fillLight = new THREE.DirectionalLight(0xcfe0ff, 0.45);
+    this.fillLight.position.set(18, -10, 12);
+    this.camera.add(this.fillLight);
+
+    this.rimLight = new THREE.DirectionalLight(0xeef5ff, 0.68);
+    this.rimLight.position.set(10, 14, -22);
+    this.camera.add(this.rimLight);
+
+    this.scene.add(this.camera);
+
+    // Root container for protein meshes
+    this.proteinGroup = new THREE.Group();
+    this.scene.add(this.proteinGroup);
+
+    // Subtle 3D spatial reference floor grid so up/down/tilt is ALWAYS immediately readable!
+    this.gridGroup = new THREE.Group();
+    this.scene.add(this.gridGroup);
+    this._rebuildFloorGrid(12);
+
+    this.raycaster = new THREE.Raycaster();
+    this.pointer = new THREE.Vector2();
+    this.cartoonMesh = null;
+    this.atomSphereMesh = null;
+
+    this.setTheme("light");
+  }
+
+  _rebuildFloorGrid(radius) {
+    while (this.gridGroup.children.length) {
+      const ch = this.gridGroup.children.pop();
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) ch.material.dispose();
+    }
+    const size = Math.max(24, Math.ceil(radius * 3.4));
+    const divs = Math.min(28, Math.max(12, Math.round(size / 2)));
+    const isDark = this.theme === "dark";
+    const cCenter = isDark ? 0x394150 : 0xc5cdd8;
+    const cGrid = isDark ? 0x222732 : 0xe3e7ee;
+
+    const grid = new THREE.GridHelper(size, divs, cCenter, cGrid);
+    grid.material.transparent = true;
+    grid.material.opacity = isDark ? 0.34 : 0.55;
+    grid.position.y = -Math.max(5.5, radius * 0.92 + 2.4);
+    this.gridGroup.add(grid);
+
+    // Subtle circular ring & north/front compass tick on the floor plane
+    const ringGeo = new THREE.RingGeometry(radius * 1.18, radius * 1.21, 64);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: isDark ? 0x454f62 : 0xbcc5d4,
+      transparent: true,
+      opacity: isDark ? 0.25 : 0.38,
+      side: THREE.DoubleSide,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.y = grid.position.y + 0.01;
+    this.gridGroup.add(ring);
+
+    this.gridGroup.visible = this.showGrid;
+  }
+
+  setTheme(theme) {
+    this.theme = theme;
+    const isDark = theme === "dark";
+    this.scene.background = new THREE.Color(isDark ? 0x111317 : 0xf7f8fa);
+    this.hemiLight.color.setHex(isDark ? 0xeef3ff : 0xffffff);
+    this.hemiLight.groundColor.setHex(isDark ? 0x181b22 : 0xd5dce6);
+    this.hemiLight.intensity = isDark ? 0.58 : 0.72;
+    this.keyLight.intensity = isDark ? 1.48 : 1.32;
+    this.rimLight.intensity = isDark ? 0.82 : 0.58;
+    this._rebuildFloorGrid(this.proteinRadius);
+    if (this.currentData) this._rebuildMeshes();
+  }
+
+  setShowGrid(flag) {
+    this.showGrid = flag;
+    this.gridGroup.visible = flag;
+  }
+
+  setSidebarOffset(px) {
+    this.sidebarOffsetPx = px;
+    this._updateCameraProjection();
+  }
+
+  setVisible(flag) {
+    this.renderer.domElement.style.display = flag ? "block" : "none";
+  }
+
+  resize() {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.camera.aspect = w / h;
+    this._updateCameraProjection();
+    this.renderer.setSize(w, h);
+  }
+
+  _updateCameraProjection() {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    // Shift camera frustum slightly left when right sidebar is open so protein centers in free canvas!
+    if (this.sidebarOffsetPx > 0) {
+      this.camera.setViewOffset(w, h, this.sidebarOffsetPx * 0.5, 22, w, h);
+    } else {
+      this.camera.setViewOffset(w, h, 0, 22, w, h);
+    }
+    this.camera.updateProjectionMatrix();
+  }
+
+  setViewPreset(view) {
+    if (view === "front") {
+      this.targetYaw = 0;
+      this.targetPitch = 0.04;
+    } else if (view === "back") {
+      this.targetYaw = Math.PI;
+      this.targetPitch = 0.04;
+    } else if (view === "top") {
+      this.targetYaw = 0;
+      this.targetPitch = 1.48;
+    } else if (view === "bottom") {
+      this.targetYaw = 0;
+      this.targetPitch = -1.48;
+    } else if (view === "side" || view === "right") {
+      this.targetYaw = Math.PI * 0.5;
+      this.targetPitch = 0.04;
+    } else if (view === "left") {
+      this.targetYaw = -Math.PI * 0.5;
+      this.targetPitch = 0.04;
+    } else if (view === "fit") {
+      this.targetYaw = 0.55;
+      this.targetPitch = 0.28;
+      this.fitCamera(true);
+    }
+  }
+
+  /**
+   * Bounding-sphere camera framing (called on new fold or Fit button).
+   * Orbiting does not alter distance or zoom.
+   */
+  fitCamera(smooth = true) {
+    const r = Math.max(3.8, this.proteinRadius);
+    const fovRad = (this.camera.fov * Math.PI) / 180;
+    const aspect = this.camera.aspect || 1.6;
+    const halfFovH = Math.atan(Math.tan(fovRad * 0.5) * Math.min(1.0, aspect));
+    const dist = (r / Math.sin(Math.min(fovRad * 0.5, halfFovH))) * 1.42;
+    this.targetDistance = Math.max(10, Math.min(180, dist));
+    this.targetPan.set(0, 0, 0);
+    if (!smooth) {
+      this.distance = this.targetDistance;
+      this.panTarget.copy(this.targetPan);
+      this.yaw = this.targetYaw;
+      this.pitch = this.targetPitch;
+    }
+  }
+
+  setProtein(data, opts = {}) {
+    const { fit = false, viewStyle, colorMode, showHBonds, showDisulfides } = opts;
+    if (viewStyle !== undefined) this.viewStyle = viewStyle;
+    if (colorMode !== undefined) this.colorMode = colorMode;
+    if (showHBonds !== undefined) this.showHBonds = showHBonds;
+    if (showDisulfides !== undefined) this.showDisulfides = showDisulfides;
+
+    this.compareItems = null;
+    this.currentData = data;
+    this._rebuildMeshes();
+    if (fit) {
+      this.fitCamera(false);
+    }
+  }
+
+
+  updateDisplayOptions({ viewStyle, colorMode, showHBonds, showDisulfides }) {
+    if (viewStyle !== undefined) this.viewStyle = viewStyle;
+    if (colorMode !== undefined) this.colorMode = colorMode;
+    if (showHBonds !== undefined) this.showHBonds = showHBonds;
+    if (showDisulfides !== undefined) this.showDisulfides = showDisulfides;
+    if (this.currentData) this._rebuildMeshes();
+  }
+
+  setHoverResidue(resIdx) {
+    if (this.hoverResIdx === resIdx) return;
+    this.hoverResIdx = resIdx;
+    if (this.currentData) this._rebuildMeshes();
+  }
+
+
+  clearProtein() {
+    this.currentData = null;
+    this.compareItems = null;
+    this.compareMeshes = [];
+    this.hoveredCompareIdx = null;
+    this._clearGroup(this.proteinGroup);
+    this.cartoonMesh = null;
+    this.atomSphereMesh = null;
+  }
+
+  _clearGroup(grp) {
+    while (grp.children.length) {
+      const ch = grp.children.pop();
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) {
+        if (Array.isArray(ch.material)) ch.material.forEach(m => m.dispose());
+        else ch.material.dispose();
+      }
+    }
+  }
+
+  _rebuildMeshes() {
+    this._clearGroup(this.proteinGroup);
+    this.cartoonMesh = null;
+    this.atomSphereMesh = null;
+    this.cartoonSampleResIdx = [];
+    this.atomMeta = [];
+    this.compareMeshes = [];
+    this.hoveredCompareIdx = null;
+
+
+    const data = this.currentData;
+    if (!data || !data.coords || !data.coords.length) return;
+
+    const { coords, backbone, seq, hbonds } = data;
+    const n = coords.length;
+
+    // Compute rotation-invariant 3D bounding radius once
+    let cx = 0, cy = 0, cz = 0;
+    for (const p of coords) { cx += p[0]; cy += p[1]; cz += p[2]; }
+    cx /= n; cy /= n; cz /= n;
+    let maxR = 3.2;
+    for (const p of coords) {
+      const r = Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz);
+      if (r > maxR) maxR = r;
+    }
+    this.proteinRadius = maxR + 2.2;
+    this._rebuildFloorGrid(this.proteinRadius);
+
+    // 1. Sculpted Mol* 3D Cartoon (for "ribbon" and "combo" when n >= 2)
+    if ((this.viewStyle === "ribbon" || this.viewStyle === "combo") && n >= 2) {
+      const built = buildMolstarCartoonGeometry(coords, backbone, seq, this.colorMode, this.theme, this.hoverResIdx);
+      if (built) {
+        const mat = new THREE.MeshPhysicalMaterial({
+          vertexColors: true,
+          roughness: this.theme === "dark" ? 0.44 : 0.42,
+          metalness: 0.04,
+          clearcoat: 0.14,
+          clearcoatRoughness: 0.45,
+          transparent: this.viewStyle === "combo",
+          opacity: this.viewStyle === "combo" ? 0.88 : 1.0,
+        });
+        this.cartoonMesh = new THREE.Mesh(built.geometry, mat);
+        this.cartoonSampleResIdx = built.sampleResIdx;
+        this.proteinGroup.add(this.cartoonMesh);
+      }
+    }
+
+    // 2. High-Craft 3D Instanced Ball-and-Stick ("atoms", "combo", or 1-residue preview)
+    if (this.viewStyle === "atoms" || this.viewStyle === "combo" || n === 1) {
+      const sidechainOnly = this.viewStyle === "combo" && n >= 2;
+      const { atoms, bonds } = buildAllAtomGraph(coords, backbone, seq, sidechainOnly);
+      this.atomMeta = atoms;
+
+      if (atoms.length > 0) {
+        const spGeo = new THREE.SphereGeometry(1, 18, 14);
+        const spMat = new THREE.MeshPhysicalMaterial({
+          roughness: 0.28,
+          metalness: 0.06,
+          clearcoat: 0.28,
+        });
+        const spMesh = new THREE.InstancedMesh(spGeo, spMat, atoms.length);
+        const dummy = new THREE.Object3D();
+        const col = new THREE.Color();
+        const scaleF = sidechainOnly ? 0.72 : 1.0;
+
+        for (let i = 0; i < atoms.length; i++) {
+          const a = atoms[i];
+          const rad = (CPK_RAD[a.el] || 0.32) * scaleF * (a.resIdx === this.hoverResIdx ? 1.25 : 1.0);
+          dummy.position.set(a.x, a.y, a.z);
+          dummy.scale.setScalar(rad);
+          dummy.updateMatrix();
+          spMesh.setMatrixAt(i, dummy.matrix);
+          col.setHex(CPK_HEX[a.el] || 0x444444);
+          if (a.resIdx === this.hoverResIdx) col.lerp(new THREE.Color(0x38bdf8), 0.45);
+          spMesh.setColorAt(i, col);
+        }
+        spMesh.instanceMatrix.needsUpdate = true;
+        if (spMesh.instanceColor) spMesh.instanceColor.needsUpdate = true;
+        this.atomSphereMesh = spMesh;
+        this.proteinGroup.add(spMesh);
+      }
+
+      if (bonds.length > 0) {
+        const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 10);
+        const cylMat = new THREE.MeshStandardMaterial({
+          color: this.theme === "dark" ? 0x9aa3b2 : 0xb5bcc7,
+          roughness: 0.42,
+          metalness: 0.08,
+        });
+        const cylMesh = new THREE.InstancedMesh(cylGeo, cylMat, bonds.length);
+        const dummy = new THREE.Object3D();
+        const up = new THREE.Vector3(0, 1, 0);
+        const pA = new THREE.Vector3(), pB = new THREE.Vector3(), dir = new THREE.Vector3(), mid = new THREE.Vector3();
+        const quat = new THREE.Quaternion();
+        const bRad = sidechainOnly ? 0.11 : 0.13;
+
+        for (let k = 0; k < bonds.length; k++) {
+          const [i, j] = bonds[k];
+          const a = atoms[i], b = atoms[j];
+          pA.set(a.x, a.y, a.z);
+          pB.set(b.x, b.y, b.z);
+          dir.subVectors(pB, pA);
+          const len = dir.length();
+          if (len < 1e-4) continue;
+          mid.addVectors(pA, pB).multiplyScalar(0.5);
+          quat.setFromUnitVectors(up, dir.normalize());
+          dummy.position.copy(mid);
+          dummy.quaternion.copy(quat);
+          dummy.scale.set(bRad, len, bRad);
+          dummy.updateMatrix();
+          cylMesh.setMatrixAt(k, dummy.matrix);
+        }
+        cylMesh.instanceMatrix.needsUpdate = true;
+        this.proteinGroup.add(cylMesh);
+      }
+    }
+
+    // 3. 3D Backbone Hydrogen-Bond Dashed Sticks
+    if (this.showHBonds && hbonds && hbonds.length && backbone && backbone.length === n) {
+      const dashPoints = [];
+      for (const [i, j] of hbonds) {
+        const pO = backbone[i]?.O;
+        const pH = backbone[j]?.H;
+        if (!pO || !pH) continue;
+        const a = new THREE.Vector3(pO[0] - cx, pO[1] - cy, pO[2] - cz);
+        const b = new THREE.Vector3(pH[0] - cx, pH[1] - cy, pH[2] - cz);
+        // 4 dashed segments
+        for (let d = 0; d < 4; d++) {
+          const t0 = d * 0.26;
+          const t1 = Math.min(1, t0 + 0.16);
+          dashPoints.push([a.clone().lerp(b, t0), a.clone().lerp(b, t1)]);
+        }
+      }
+      if (dashPoints.length) {
+        const geo = new THREE.CylinderGeometry(0.065, 0.065, 1, 8);
+        const mat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+        const mesh = new THREE.InstancedMesh(geo, mat, dashPoints.length);
+        const dummy = new THREE.Object3D();
+        const up = new THREE.Vector3(0, 1, 0);
+        const dir = new THREE.Vector3(), mid = new THREE.Vector3(), quat = new THREE.Quaternion();
+        dashPoints.forEach(([pA, pB], idx) => {
+          dir.subVectors(pB, pA);
+          const len = dir.length();
+          mid.addVectors(pA, pB).multiplyScalar(0.5);
+          quat.setFromUnitVectors(up, dir.normalize());
+          dummy.position.copy(mid);
+          dummy.quaternion.copy(quat);
+          dummy.scale.set(1, len, 1);
+          dummy.updateMatrix();
+          mesh.setMatrixAt(idx, dummy.matrix);
+        });
+        mesh.instanceMatrix.needsUpdate = true;
+        this.proteinGroup.add(mesh);
+      }
+    }
+
+    // 4. 3D Golden Disulfide Bridges (Cys-Cys within 6.2 A)
+    if (this.showDisulfides) {
+      const cys = [];
+      for (let i = 0; i < n; i++) if (seq[i] === "C") cys.push(i);
+      const bridges = [];
+      for (let a = 0; a < cys.length; a++) {
+        for (let b = a + 1; b < cys.length; b++) {
+          const i = cys[a], j = cys[b];
+          if (j - i < 4) continue;
+          const pA = backbone && backbone[i]?.CB ? backbone[i].CB : coords[i];
+          const pB = backbone && backbone[j]?.CB ? backbone[j].CB : coords[j];
+          const dist = Math.hypot(pA[0] - pB[0], pA[1] - pB[1], pA[2] - pB[2]);
+          if (dist <= 6.2) {
+            bridges.push([
+              new THREE.Vector3(pA[0] - cx, pA[1] - cy, pA[2] - cz),
+              new THREE.Vector3(pB[0] - cx, pB[1] - cy, pB[2] - cz),
+            ]);
+          }
+        }
+      }
+      if (bridges.length) {
+        const geo = new THREE.CylinderGeometry(0.14, 0.14, 1, 10);
+        const mat = new THREE.MeshStandardMaterial({ color: 0xf0b429, roughness: 0.3, metalness: 0.25 });
+        const mesh = new THREE.InstancedMesh(geo, mat, bridges.length);
+        const dummy = new THREE.Object3D();
+        const up = new THREE.Vector3(0, 1, 0);
+        const dir = new THREE.Vector3(), mid = new THREE.Vector3(), quat = new THREE.Quaternion();
+        bridges.forEach(([pA, pB], idx) => {
+          dir.subVectors(pB, pA);
+          const len = dir.length();
+          mid.addVectors(pA, pB).multiplyScalar(0.5);
+          quat.setFromUnitVectors(up, dir.normalize());
+          dummy.position.copy(mid);
+          dummy.quaternion.copy(quat);
+          dummy.scale.set(1, len, 1);
+          dummy.updateMatrix();
+          mesh.setMatrixAt(idx, dummy.matrix);
+        });
+        mesh.instanceMatrix.needsUpdate = true;
+        this.proteinGroup.add(mesh);
+      }
+    }
+  }
+
+  _initInput() {
+    const dom = this.renderer.domElement;
+    let dragging = false;
+    let panning = false;
+    let lastX = 0, lastY = 0;
+
+    dom.addEventListener("contextmenu", e => e.preventDefault());
+    dom.addEventListener("mousedown", e => {
+      dragging = true;
+      panning = e.shiftKey || e.button === 2 || e.button === 1;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      dom.style.cursor = "grabbing";
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+      panning = false;
+      dom.style.cursor = "grab";
+    });
+    window.addEventListener("mousemove", e => {
+      if (dragging) {
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+
+        if (panning) {
+          // True screen-plane pan scaled cleanly by camera distance!
+          const panSpeed = this.distance * 0.00145;
+          const right = new THREE.Vector3();
+          const up = new THREE.Vector3();
+          this.camera.matrixWorld.extractBasis(right, up, new THREE.Vector3());
+          this.targetPan.addScaledVector(right, -dx * panSpeed);
+          this.targetPan.addScaledVector(up, dy * panSpeed);
+        } else {
+          this.targetYaw -= dx * 0.0075;
+          this.targetPitch = Math.max(-1.50, Math.min(1.50, this.targetPitch + dy * 0.0075));
+        }
+        return;
+      }
+
+      if (e.target === dom && (this.currentData || this.compareMeshes.length)) {
+        this._pickResidue(e.clientX, e.clientY);
+      } else if (e.target !== dom) {
+        if (this.hoveredCompareIdx !== null) {
+          this.setHoveredCompareRibbon(null);
+          if (this.callbacks.onCompareHover) this.callbacks.onCompareHover(null);
+        }
+        if (this.hoverResIdx !== null) {
+          this.setHoverResidue(null);
+          if (this.callbacks.onHover) this.callbacks.onHover(null, e.clientX, e.clientY);
+        }
+      }
+    });
+
+    dom.addEventListener("mouseleave", e => {
+      if (dragging) return;
+      if (this.hoveredCompareIdx !== null) {
+        this.setHoveredCompareRibbon(null);
+        if (this.callbacks.onCompareHover) this.callbacks.onCompareHover(null);
+      }
+      if (this.hoverResIdx !== null) this.setHoverResidue(null);
+      if (this.callbacks.onHover) this.callbacks.onHover(null, e.clientX, e.clientY, null);
+    });
+
+    dom.addEventListener("wheel", e => {
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 1.11 : 0.90;
+      this.targetDistance = Math.max(5.5, Math.min(240, this.targetDistance * factor));
+    }, { passive: false });
+  }
+
+  _pickResidue(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+
+    // In 3D Compare Mode: raycast across ALL compared ribbons so hovering focuses that ribbon!
+    if (this.compareMeshes.length > 0) {
+      const cmpTargets = this.compareMeshes.map(e => e.mesh);
+      const hits = this.raycaster.intersectObjects(cmpTargets, false);
+      if (hits.length > 0) {
+        const h = hits[0];
+        const rankIdx = h.object.userData.compareRankIdx;
+        this.setHoveredCompareRibbon(rankIdx);
+        if (this.callbacks.onCompareHover) this.callbacks.onCompareHover(rankIdx);
+        const sIdx = h.face ? (h.object.userData.sampleResIdx?.[h.face.a] ?? null) : null;
+        if (this.callbacks.onHover) this.callbacks.onHover(sIdx, clientX, clientY, rankIdx);
+      } else {
+        if (this.hoveredCompareIdx !== null) {
+          this.setHoveredCompareRibbon(null);
+          if (this.callbacks.onCompareHover) this.callbacks.onCompareHover(null);
+        }
+        if (this.callbacks.onHover) this.callbacks.onHover(null, clientX, clientY, null);
+      }
+      return;
+    }
+
+    const targets = [];
+    if (this.cartoonMesh) targets.push(this.cartoonMesh);
+    if (this.atomSphereMesh) targets.push(this.atomSphereMesh);
+    if (!targets.length) return;
+
+    const hits = this.raycaster.intersectObjects(targets, false);
+    let hitRes = null;
+    if (hits.length > 0) {
+      const h = hits[0];
+      if (h.object === this.cartoonMesh && h.face) {
+        hitRes = this.cartoonSampleResIdx[h.face.a] ?? null;
+      } else if (h.object === this.atomSphereMesh && h.instanceId != null) {
+        hitRes = this.atomMeta[h.instanceId]?.resIdx ?? null;
+      }
+    }
+    if (hitRes !== this.hoverResIdx) {
+      this.setHoverResidue(hitRes);
+    }
+    if (this.callbacks.onHover) {
+      this.callbacks.onHover(hitRes, clientX, clientY);
+    }
+  }
+
+  _applyCamera() {
+    // Smooth exponential damping for buttery navigation
+    const k = 0.22;
+    this.yaw += (this.targetYaw - this.yaw) * k;
+    this.pitch += (this.targetPitch - this.pitch) * k;
+    this.distance += (this.targetDistance - this.distance) * k;
+    this.panTarget.lerp(this.targetPan, k);
+
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+
+    this.camera.position.set(
+      this.panTarget.x + this.distance * cp * sy,
+      this.panTarget.y + this.distance * sp,
+      this.panTarget.z + this.distance * cp * cy
+    );
+    this.camera.lookAt(this.panTarget);
+
+    if (this.callbacks.onCameraChange) {
+      this.callbacks.onCameraChange(this.yaw, this.pitch);
+    }
+  }
+
+  _startLoop() {
+    const tick = () => {
+      requestAnimationFrame(tick);
+      if (this.renderer.domElement.style.display === "none") return;
+      this._applyCamera();
+      this.renderer.render(this.scene, this.camera);
+    };
+    tick();
+  }
+}
