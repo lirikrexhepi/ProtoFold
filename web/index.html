@@ -912,7 +912,912 @@
   </div>
 
   <script>
-    console.log('protofold init');
+    const LUCIDE_SVG = {
+      "atom": '<circle cx="12" cy="12" r="1"/><path d="M20.2 20.2c2.04-2.03.02-7.36-4.5-11.9-4.54-4.52-9.87-6.54-11.9-4.5-2.04 2.03-.02 7.36 4.5 11.9 4.54 4.52 9.87 6.54 11.9 4.5Z"/><path d="M15.7 15.7c4.52-4.54 6.54-9.87 4.5-11.9-2.03-2.04-7.36-.02-11.9 4.5-4.52 4.54-6.54 9.87-4.5 11.9 2.03 2.04 7.36.02 11.9-4.5Z"/>',
+      "waves": '<path d="M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/><path d="M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/><path d="M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/>',
+      "layers": '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+      "flask-conical": '<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/><path d="M6.453 15h11.094"/><path d="M8.5 2h7"/>',
+      "droplet": '<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"/>',
+      "grid-2x2": '<path d="M12 3v18"/><path d="M3 12h18"/><rect x="3" y="3" width="18" height="18" rx="2"/>',
+      "box": '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+      "delete": '<path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6"/><path d="m18 9-6 6"/>',
+      "trash-2": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+      "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+      "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+      "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+      "shuffle": '<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>',
+      "bar-chart-2": '<line x1="18" x2="18" y1="20" y2="10"/><line x1="12" x2="12" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="14"/>',
+      "sliders-horizontal": '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+      "play": '<polygon points="6 3 20 12 6 21 6 3"/>',
+    };
+
+    function renderLucideIcons() {
+      document.querySelectorAll("[data-lucide]").forEach(el => {
+        const name = el.getAttribute("data-lucide");
+        if (LUCIDE_SVG[name]) {
+          const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("viewBox", "0 0 24 24");
+          svg.setAttribute("class", "lucide");
+          if (el.id) svg.id = el.id;
+          svg.innerHTML = LUCIDE_SVG[name];
+          el.replaceWith(svg);
+        }
+      });
+    }
+    renderLucideIcons();
+  </script>
+
+  <script type="module">
+    import { ProteinViewer3D, alignStructureToRef } from "/js/viewer3d.js";
+
+    const canvas2d = document.getElementById("canvas2d");
+    const ctx2d = canvas2d.getContext("2d");
+
+    const state = {
+      sequence: "",
+      presets: [],
+      presetIdx: -1,
+      dim: 3,
+      mode: "mj",
+      viewStyle: "ribbon",
+      colorMode: "rainbow",
+      theme: "light",
+      strategy: "auto",
+      aaMap: {},
+      currentResult: null,
+      top5: [],
+      selectedRank: 0,
+      displayCoords: [],
+      currentBackbone: null,
+      currentHBonds: [],
+      currentSS: "",
+      currentQuality: null,
+      showHBonds: false,
+      showDisulfides: false,
+      showGrid: true,
+      compareMode: false,
+      compareSelected: new Set([0, 1, 2]),
+      compareRmsds: {},
+      animRaf: null,
+      hasResults: false,
+      hoverResIdx: null,
+      // 2D view pan/zoom
+      zoom2d: 1.0,
+      pan2dX: 0,
+      pan2dY: 0,
+      drag2d: false,
+      last2dX: 0,
+      last2dY: 0,
+      hit2d: [],
+      // Gizmo clickable endpoints
+      gizmoHits: [],
+    };
+
+    // Initialize True Mol*-Style Three.js WebGL 3D Viewer
+    const viewer = new ProteinViewer3D(document.getElementById("viewport3d"), {
+      onHover: (resIdx, clientX, clientY, compareRankIdx = null) => {
+        state.hoverResIdx = resIdx;
+        highlightSeqChip(resIdx);
+        showHoverPill(resIdx, clientX, clientY, compareRankIdx);
+      },
+      onCompareHover: (rankIdx) => {
+        document.querySelectorAll("#top5List [data-rank]").forEach(btn => {
+          const r = parseInt(btn.dataset.rank, 10);
+          btn.style.outline = (rankIdx !== null && r === rankIdx) ? "1.5px solid rgba(255,255,255,0.65)" : "";
+        });
+      },
+      onCameraChange: (yaw, pitch) => {
+        drawOrientationGizmo(yaw, pitch);
+      },
+    });
+
+    // Expose tiny helper for debugging & automated visual verification
+    window.__pfs = { state, viewer };
+
+    function updateAtomLegendVisibility() {
+      const leg = document.getElementById("atomLegend");
+      const show = state.dim === 3 && state.viewStyle === "atoms";
+      leg.classList.toggle("visible", show);
+    }
+
+    function updateSidebarOffset() {
+      const hidden = document.getElementById("rightStack").classList.contains("hidden");
+      const hasCard = document.getElementById("resultsCard").style.display !== "none";
+      viewer.setSidebarOffset(!hidden && hasCard ? 280 : 0);
+    }
+
+    function updateDimUI() {
+      const is3D = state.dim === 3;
+      viewer.setVisible(is3D);
+      canvas2d.style.display = is3D ? "none" : "block";
+      document.getElementById("navHud").style.display = is3D ? "flex" : "none";
+      document.getElementById("stylePill").style.display = is3D ? "flex" : "none";
+      updateAtomLegendVisibility();
+      if (!is3D) {
+        resize2D();
+        draw2DSchematic();
+      }
+    }
+
+    function highlightSeqChip(resIdx) {
+      document.querySelectorAll("[data-res-chip]").forEach(el => {
+        el.classList.toggle("active", parseInt(el.dataset.resChip, 10) === resIdx);
+      });
+    }
+
+    function showHoverPill(resIdx, clientX, clientY, compareRankIdx = null) {
+      const pill = document.getElementById("hoverPill");
+      if (resIdx === null || !state.sequence[resIdx]) {
+        pill.style.display = "none";
+        return;
+      }
+      const code = state.sequence[resIdx];
+      const aa = state.aaMap[code];
+      const cand = compareRankIdx !== null ? state.top5[compareRankIdx] : null;
+      const bbList = cand?.backbone || state.currentBackbone;
+      const bb = bbList && bbList[resIdx];
+      const ssName = bb ? (bb.ss === "H" ? "α-Helix" : bb.ss === "E" ? "β-Strand" : "Coil") : "";
+      const plddt = bb && bb.plddt != null ? `pLDDT ${bb.plddt.toFixed(0)}` : "";
+      const ang = bb && bb.phi != null ? `φ ${bb.phi}° ψ ${bb.psi}°` : "";
+      const parts = [];
+      if (cand) parts.push(`#${cand.rank} ${shortAlgoName(cand.label)} (${cand.score.toFixed(2)})`);
+      parts.push(`#${resIdx + 1} ${aa ? aa.name : code} (${code})`);
+      if (ssName) parts.push(ssName);
+      if (plddt) parts.push(plddt);
+      if (ang && !cand) parts.push(ang);
+      pill.textContent = parts.join(" · ");
+      pill.style.left = `${Math.min(window.innerWidth - 360, Math.max(12, clientX + 14))}px`;
+      pill.style.top = `${Math.max(12, clientY - 36)}px`;
+      pill.style.display = "block";
+    }
+
+    // -----------------------------------------------------------------------
+    // Clickable 3D Orientation Triad Gizmo (synced live with Three.js camera!)
+    // -----------------------------------------------------------------------
+    function drawOrientationGizmo(yaw, pitch) {
+      const gc = document.getElementById("gizmoCanvas");
+      if (!gc) return;
+      const ctx = gc.getContext("2d");
+      const cw = gc.width, ch = gc.height;
+      ctx.clearRect(0, 0, cw, ch);
+
+      const cx = cw * 0.5, cy = ch * 0.5, len = 48;
+      // Transform world basis vectors into camera view space matching Three.js spherical orbit
+      const cyw = Math.cos(yaw), syw = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+
+      // Camera basis: forward = (-cp*syw, -sp, -cp*cyw), right = (cyw, 0, -syw), up = (-sp*syw, cp, -sp*cyw)
+      const projAxis = (x, y, z) => {
+        const vx = x * cyw - z * syw;
+        const vy = -x * sp * syw + y * cp - z * sp * cyw;
+        const vz = x * cp * syw + y * sp + z * cp * cyw;
+        return { x: vx, y: -vy, z: vz };
+      };
+
+      const axes = [
+        { label: "X", v: projAxis(1, 0, 0), col: "#ef5350", view: "side" },
+        { label: "Y", v: projAxis(0, 1, 0), col: "#3dd68c", view: "top" },
+        { label: "Z", v: projAxis(0, 0, 1), col: "#4d8eff", view: "front" },
+        { label: "-X", v: projAxis(-1, 0, 0), col: "rgba(239,83,80,0.45)", view: "left", neg: true },
+        { label: "-Y", v: projAxis(0, -1, 0), col: "rgba(61,214,140,0.45)", view: "bottom", neg: true },
+        { label: "-Z", v: projAxis(0, 0, -1), col: "rgba(77,142,255,0.45)", view: "back", neg: true },
+      ];
+      axes.sort((a, b) => a.v.z - b.v.z);
+
+      // Subtle sphere guide ring
+      ctx.beginPath();
+      ctx.arc(cx, cy, len + 16, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      state.gizmoHits = [];
+      for (const ax of axes) {
+        const ex = cx + ax.v.x * len;
+        const ey = cy + ax.v.y * len;
+        if (ax.neg) {
+          ctx.beginPath();
+          ctx.arc(ex, ey, 6, 0, Math.PI * 2);
+          ctx.fillStyle = ax.col;
+          ctx.fill();
+          state.gizmoHits.push({ x: ex / 2, y: ey / 2, r: 9, view: ax.view });
+          continue;
+        }
+        const front = ax.v.z >= -0.05;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(ex, ey);
+        ctx.strokeStyle = ax.col;
+        ctx.globalAlpha = front ? 1.0 : 0.45;
+        ctx.lineWidth = front ? 4.0 : 2.5;
+        ctx.lineCap = "round";
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(ex, ey, front ? 13 : 10.5, 0, Math.PI * 2);
+        ctx.fillStyle = ax.col;
+        ctx.fill();
+
+        ctx.globalAlpha = 1.0;
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "700 13px Inter, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(ax.label, ex, ey + 0.5);
+        state.gizmoHits.push({ x: ex / 2, y: ey / 2, r: 12, view: ax.view });
+      }
+    }
+
+    document.getElementById("gizmoCanvas").addEventListener("click", (e) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      for (let i = state.gizmoHits.length - 1; i >= 0; i--) {
+        const h = state.gizmoHits[i];
+        if (Math.hypot(mx - h.x, my - h.y) <= h.r + 3) {
+          viewer.setViewPreset(h.view);
+          return;
+        }
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // 2D Lattice Renderer
+    // -----------------------------------------------------------------------
+    function resize2D() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas2d.width = window.innerWidth * dpr;
+      canvas2d.height = window.innerHeight * dpr;
+      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function draw2DSchematic() {
+      const w = window.innerWidth, h = window.innerHeight;
+      const isDark = state.theme === "dark";
+      ctx2d.fillStyle = isDark ? "#111317" : "#f7f8fa";
+      ctx2d.fillRect(0, 0, w, h);
+
+      const coords = state.displayCoords;
+      if (!coords || !coords.length) {
+        state.hit2d = [];
+        return;
+      }
+
+      const n = coords.length;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      coords.forEach(p => {
+        minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+        minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+      });
+
+      const sidebarOpen = state.hasResults && !document.getElementById("rightStack").classList.contains("hidden");
+      const areaW = w - (sidebarOpen ? 360 : 120);
+      const areaH = h - 220;
+      const cx = (sidebarOpen ? (w - 260) : w) * 0.50 + state.pan2dX;
+      const cy = 58 + areaH * 0.50 + state.pan2dY;
+      const step = Math.min(62, areaW / Math.max(3, maxX - minX + 2), areaH / Math.max(3, maxY - minY + 2)) * state.zoom2d;
+      const ox = cx - ((minX + maxX) / 2) * step;
+      const oy = cy - ((minY + maxY) / 2) * step;
+
+      ctx2d.strokeStyle = isDark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.055)";
+      ctx2d.lineWidth = 1;
+      for (let gx = ((ox % step) + step) % step; gx < w; gx += step) {
+        ctx2d.beginPath(); ctx2d.moveTo(gx, 0); ctx2d.lineTo(gx, h); ctx2d.stroke();
+      }
+      for (let gy = ((oy % step) + step) % step; gy < h; gy += step) {
+        ctx2d.beginPath(); ctx2d.moveTo(0, gy); ctx2d.lineTo(w, gy); ctx2d.stroke();
+      }
+
+      // Non-bonded lattice contacts
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 2; j < n; j++) {
+          if (Math.abs(coords[i][0] - coords[j][0]) + Math.abs(coords[i][1] - coords[j][1]) === 1) {
+            ctx2d.save();
+            ctx2d.strokeStyle = "rgba(77, 142, 255, 0.55)";
+            ctx2d.lineWidth = 2.2;
+            ctx2d.setLineDash([5, 5]);
+            ctx2d.beginPath();
+            ctx2d.moveTo(ox + coords[i][0] * step, oy + coords[i][1] * step);
+            ctx2d.lineTo(ox + coords[j][0] * step, oy + coords[j][1] * step);
+            ctx2d.stroke();
+            ctx2d.restore();
+          }
+        }
+      }
+
+      // Covalent chain
+      ctx2d.strokeStyle = isDark ? "#dce2ec" : "#222731";
+      ctx2d.lineWidth = 3;
+      ctx2d.beginPath();
+      coords.forEach((p, i) => {
+        const sx = ox + p[0] * step, sy = oy + p[1] * step;
+        if (i === 0) ctx2d.moveTo(sx, sy); else ctx2d.lineTo(sx, sy);
+      });
+      ctx2d.stroke();
+
+      const rad = Math.max(12, Math.min(19, step * 0.30));
+      state.hit2d = [];
+      coords.forEach((p, i) => {
+        const sx = ox + p[0] * step, sy = oy + p[1] * step;
+        const code = state.sequence[i] || "A";
+        const aa = state.aaMap[code];
+        const oily = aa ? aa.trait === "oily" : false;
+        state.hit2d.push({ sx, sy, r: rad, resIdx: i });
+
+        ctx2d.beginPath();
+        ctx2d.arc(sx, sy, rad, 0, Math.PI * 2);
+        ctx2d.fillStyle = oily ? (isDark ? "#e6eaf2" : "#1c2028") : (isDark ? "#232833" : "#ffffff");
+        ctx2d.fill();
+        ctx2d.strokeStyle = i === state.hoverResIdx ? "#4d8eff" : (isDark ? "#8b94a4" : "#1c2028");
+        ctx2d.lineWidth = i === state.hoverResIdx ? 3 : 2;
+        ctx2d.stroke();
+
+        ctx2d.fillStyle = oily ? (isDark ? "#14171e" : "#ffffff") : (isDark ? "#e6eaf2" : "#1c2028");
+        ctx2d.font = `600 ${Math.round(rad * 0.72)}px Inter, sans-serif`;
+        ctx2d.textAlign = "center";
+        ctx2d.textBaseline = "middle";
+        ctx2d.fillText(code, sx, sy + 0.5);
+      });
+    }
+
+    canvas2d.addEventListener("mousedown", e => {
+      state.drag2d = true;
+      state.last2dX = e.clientX;
+      state.last2dY = e.clientY;
+    });
+    window.addEventListener("mouseup", () => { state.drag2d = false; });
+    window.addEventListener("mousemove", e => {
+      if (state.dim !== 2) return;
+      if (state.drag2d) {
+        state.pan2dX += e.clientX - state.last2dX;
+        state.pan2dY += e.clientY - state.last2dY;
+        state.last2dX = e.clientX;
+        state.last2dY = e.clientY;
+        draw2DSchematic();
+        return;
+      }
+      if (e.target === canvas2d) {
+        let hit = null;
+        for (const t of state.hit2d) {
+          if (Math.hypot(e.clientX - t.sx, e.clientY - t.sy) <= t.r + 4) { hit = t.resIdx; break; }
+        }
+        if (hit !== state.hoverResIdx) {
+          state.hoverResIdx = hit;
+          highlightSeqChip(hit);
+          draw2DSchematic();
+        }
+        showHoverPill(hit, e.clientX, e.clientY);
+      }
+    });
+    canvas2d.addEventListener("wheel", e => {
+      e.preventDefault();
+      state.zoom2d = Math.max(0.35, Math.min(4.0, state.zoom2d * (e.deltaY > 0 ? 0.90 : 1.11)));
+      draw2DSchematic();
+    }, { passive: false });
+
+    // -----------------------------------------------------------------------
+    // Sync Stage & Sequence UI
+    // -----------------------------------------------------------------------
+    // Distinct ribbon colors for 3D multi-algorithm comparison
+    const COMPARE_PALETTE = [
+      { hex: null,     css: "linear-gradient(135deg,#3b6ef5,#38c97a,#e8554e)" }, // #1 Rainbow (Primary)
+      { hex: 0xef4444, css: "#ef4444" }, // #2 Coral Red
+      { hex: 0xf59e0b, css: "#f59e0b" }, // #3 Amber Gold
+      { hex: 0xa855f7, css: "#a855f7" }, // #4 Violet
+      { hex: 0x06b6d4, css: "#06b6d4" }, // #5 Cyan
+    ];
+
+    function renderStage(fit = false) {
+      if (state.dim === 2) {
+        draw2DSchematic();
+        return;
+      }
+      if (state.compareMode && state.top5.length > 1) {
+        const ref = state.top5[0];
+        const items = [];
+        state.compareRmsds = { 0: 0.0 };
+        state.top5.forEach((cand, idx) => {
+          if (!state.compareSelected.has(idx)) return;
+          const pal = COMPARE_PALETTE[idx % COMPARE_PALETTE.length];
+          if (idx === 0) {
+            items.push({
+              coords: cand.coords,
+              backbone: cand.backbone || null,
+              seq: state.sequence,
+              colorHex: pal.hex,
+              isPrimary: true,
+              rankIdx: idx,
+            });
+          } else {
+            const aligned = alignStructureToRef(ref.coords, cand.coords, cand.backbone || null);
+            state.compareRmsds[idx] = aligned.rmsd;
+            items.push({
+              coords: aligned.coords,
+              backbone: aligned.backbone,
+              seq: state.sequence,
+              colorHex: pal.hex,
+              isPrimary: false,
+              rankIdx: idx,
+            });
+          }
+        });
+        if (!items.length) {
+          state.compareSelected.add(0);
+          items.push({
+            coords: ref.coords,
+            backbone: ref.backbone || null,
+            seq: state.sequence,
+            colorHex: null,
+            isPrimary: true,
+          });
+        }
+        viewer.setCompareRibbons(items, { fit });
+        return;
+      }
+      if (!state.displayCoords || !state.displayCoords.length) {
+        viewer.clearProtein();
+        return;
+      }
+      viewer.setProtein(
+        {
+          coords: state.displayCoords,
+          backbone: state.currentBackbone,
+          seq: state.sequence,
+          hbonds: state.currentHBonds,
+        },
+        {
+          fit,
+          viewStyle: state.viewStyle,
+          colorMode: state.colorMode,
+          showHBonds: state.showHBonds,
+          showDisulfides: state.showDisulfides,
+        }
+      );
+    }
+
+    function setUnfoldedCoords() {
+      const n = state.sequence.length;
+      const step = state.dim === 3 ? 3.8 : 1.0;
+      state.displayCoords = Array.from({ length: n }, (_, i) => [
+        (i - (n - 1) / 2) * step,
+        (i % 2 === 0 ? 0.55 : -0.55) * (state.dim === 3 ? 1 : 0),
+        0,
+      ]);
+    }
+
+    function clearResultsUI() {
+      state.hasResults = false;
+      state.currentResult = null;
+      state.top5 = [];
+      state.currentBackbone = null;
+      state.currentHBonds = [];
+      state.currentSS = "";
+      state.currentQuality = null;
+      state.compareMode = false;
+      document.getElementById("compareBtn")?.classList.remove("active");
+      document.getElementById("resultsCard").style.display = "none";
+      updateSidebarOffset();
+    }
+
+    function syncSeq() {
+      const el = document.getElementById("seqDisplay");
+      if (!state.sequence) {
+        el.textContent = "Write amino acids below or press Shuffle to load a protein";
+        el.classList.add("empty");
+        return;
+      }
+      el.classList.remove("empty");
+      el.innerHTML = state.sequence.split("").map((ch, idx) => {
+        const ss = state.currentSS && state.currentSS[idx] ? state.currentSS[idx] : "";
+        return `<span class="res-chip ${idx === state.hoverResIdx ? "active" : ""}" data-res-chip="${idx}">
+          <span class="r-num">${idx + 1}</span>
+          <span class="r-aa">${ch}</span>
+          <span class="r-ss ${ss ? "ss-" + ss : ""}"></span>
+        </span>`;
+      }).join("");
+      el.querySelectorAll("[data-res-chip]").forEach(chip => {
+        chip.onmouseenter = (e) => {
+          const idx = parseInt(chip.dataset.resChip, 10);
+          state.hoverResIdx = idx;
+          if (state.dim === 3) viewer.setHoverResidue(idx);
+          else draw2DSchematic();
+          showHoverPill(idx, e.clientX, e.clientY + 42);
+        };
+        chip.onmouseleave = () => {
+          state.hoverResIdx = null;
+          if (state.dim === 3) viewer.setHoverResidue(null);
+          else draw2DSchematic();
+          showHoverPill(null, 0, 0);
+        };
+      });
+    }
+
+    function appendAA(code) {
+      cancelAnimationFrame(state.animRaf);
+      state.sequence += code;
+      clearResultsUI();
+      setUnfoldedCoords();
+      syncSeq();
+      renderStage(true);
+    }
+
+    function describeScore(score, n) {
+      const ratio = score / Math.max(1, n);
+      if (ratio <= -1.25) return "Native-like";
+      if (ratio <= -0.65) return "Strong fold";
+      if (ratio < 0) return "Compact fold";
+      return "Unfolded";
+    }
+
+    function shortAlgoName(label) {
+      if (!label) return "Auto";
+      if (label.includes("ProtoFold") || label.includes("Fragment Descent")) return "Fragment Descent - ProtoFold";
+      if (label.includes("Hybrid")) return "Hybrid";
+      if (label.includes("Beam") && label.includes("AI")) return "AI Beam";
+      if (label.includes("Beam")) return "Beam";
+      if (label.includes("Branch")) return "Branch & Bound";
+      if (label.includes("Cooling") || label.includes("Annealing")) return "Cooling (SA)";
+      if (label.includes("Genetic")) return "Genetic";
+      if (label.includes("A*")) return "A* Search";
+      return label;
+    }
+
+    function renderInspectorPanes(data, activeCand) {
+      const q = activeCand?.quality || data.quality || null;
+      const sc = activeCand ? activeCand.score : data.energy.total;
+      const targetE = data.target_energy || Math.min(-1, sc * 1.15);
+      const pct = Math.max(0, Math.min(100, Math.round((sc / targetE) * 100)));
+
+      document.getElementById("sbScore").textContent = sc.toFixed(2);
+      document.getElementById("sbBadge").textContent = describeScore(sc, state.sequence.length);
+      document.getElementById("sbAlgoName").textContent = shortAlgoName(activeCand?.label || data.algorithm);
+      document.getElementById("sbExplain").textContent = `Target ~${targetE.toFixed(1)} (${pct}% achieved · lower = more stable)`;
+      document.getElementById("targetBarFill").style.width = `${pct}%`;
+
+      document.getElementById("sbTime").textContent = `${(activeCand?.time_sec ?? data.runtime_sec).toFixed(2)}s`;
+      document.getElementById("sbMem").textContent = `${Math.round(activeCand?.peak_memory_kb ?? data.peak_memory_kb)} KB`;
+
+      if (state.dim === 3) {
+        const hbCount = (activeCand?.hbonds || data.hbonds || []).length;
+        document.getElementById("sbHBondsLbl").textContent = "H-Bonds";
+        document.getElementById("sbHBonds").textContent = `${hbCount}`;
+        document.getElementById("sbPlddtLbl").textContent = "pLDDT Conf.";
+        document.getElementById("sbPlddt").textContent = q ? `${q.mean_plddt.toFixed(1)}` : "—";
+      } else {
+        const contacts = activeCand?.contacts ?? data.energy.contacts.filter(c => c[2] < 0).length;
+        document.getElementById("sbHBondsLbl").textContent = "Contacts";
+        document.getElementById("sbHBonds").textContent = `${contacts}`;
+        document.getElementById("sbPlddtLbl").textContent = "States";
+        document.getElementById("sbPlddt").textContent = (activeCand?.states_explored ?? data.states_explored).toLocaleString();
+      }
+
+      // 1. Top Folds Pane (clickable single-select OR multi-ribbon toggle in 3D Compare Mode!)
+      const list = document.getElementById("top5List");
+      const hintHtml = state.compareMode
+        ? `<div class="cmp-hint">3D Ribbon Compare: click folds below to toggle overlay (aligned to #1)</div>`
+        : "";
+      list.innerHTML = hintHtml + state.top5.map((item, idx) => {
+        const pal = COMPARE_PALETTE[idx % COMPARE_PALETTE.length];
+        const isActive = state.compareMode ? state.compareSelected.has(idx) : idx === state.selectedRank;
+        const dotHtml = state.compareMode
+          ? `<span class="top5-dot" style="background:${pal.css};opacity:${isActive ? 1 : 0.25}"></span>`
+          : "";
+        const rmsdVal = state.compareMode && idx > 0 && state.compareRmsds[idx] != null
+          ? ` · ${state.compareRmsds[idx].toFixed(1)}Å`
+          : ` · ${(item.time_sec ?? data.runtime_sec).toFixed(2)}s`;
+        return `
+        <button class="top5-row ${isActive ? "active" : ""}" data-rank="${idx}">
+          <span class="top5-left" style="display:inline-flex;align-items:center">${dotHtml}#${item.rank} · ${shortAlgoName(item.label)}</span>
+          <span class="top5-meta">${item.score.toFixed(2)}${rmsdVal}</span>
+        </button>`;
+      }).join("");
+
+      list.querySelectorAll("[data-rank]").forEach(btn => {
+        btn.onmouseenter = () => {
+          if (state.compareMode && state.dim === 3) {
+            const idx = parseInt(btn.dataset.rank, 10);
+            if (state.compareSelected.has(idx)) viewer.setHoveredCompareRibbon(idx);
+          }
+        };
+        btn.onmouseleave = () => {
+          if (state.compareMode && state.dim === 3) {
+            viewer.setHoveredCompareRibbon(null);
+          }
+        };
+        btn.onclick = () => {
+          const idx = parseInt(btn.dataset.rank, 10);
+          cancelAnimationFrame(state.animRaf);
+          if (state.compareMode && state.dim === 3) {
+            if (state.compareSelected.has(idx)) {
+              if (state.compareSelected.size > 1) state.compareSelected.delete(idx);
+            } else {
+              state.compareSelected.add(idx);
+            }
+            renderStage(false);
+            renderInspectorPanes(data, state.top5[state.selectedRank] || state.top5[0]);
+            return;
+          }
+          state.selectedRank = idx;
+          const cand = state.top5[idx];
+          state.displayCoords = cand.coords;
+          state.currentBackbone = cand.backbone || null;
+          state.currentHBonds = cand.hbonds || [];
+          state.currentSS = cand.secondary_structure || "";
+          state.currentQuality = cand.quality || null;
+          syncSeq();
+          renderInspectorPanes(data, cand);
+          renderStage(true);
+        };
+      });
+
+      const qStrip = document.getElementById("qualStrip");
+      if (q && state.dim === 3) {
+        qStrip.innerHTML = `
+          <span class="q-chip">Rama ${q.rama_favored_pct}%</span>
+          <span class="q-chip">Rg ${q.rg}Å</span>
+          <span class="q-chip">α ${Math.round(q.helix_pct)}% · β ${Math.round(q.sheet_pct)}%</span>
+          <span class="q-chip">Clashes 0</span>
+        `;
+      } else {
+        qStrip.innerHTML = `<span class="q-chip">Valid 2D SAW</span><span class="q-chip">0 clashes</span>`;
+      }
+
+      // 2. Physics Breakdown Pane (all biophysical energy terms modeled!)
+      const physEl = document.getElementById("physicsList");
+      if (q && q.energy_terms && state.dim === 3) {
+        const terms = [
+          { name: "MJ-1996 Side-Chain Contacts", val: q.energy_terms.contacts },
+          { name: `Cooperative H-Bonds (α:${q.hbond_helix} β:${q.hbond_sheet})`, val: q.energy_terms.hbonds },
+          { name: "Windowed Ramachandran & SS", val: q.energy_terms.ramachandran },
+          { name: "SASA Hydrophobic Solvation", val: q.energy_terms.solvation },
+          { name: `Debye-Hückel Electrostatics (${q.salt_bridges} SB)`, val: q.energy_terms.electrostatics },
+          { name: `Cys-Cys Disulfide Bridges (${q.disulfides})`, val: q.energy_terms.disulfides },
+          { name: "Flory Compactness Envelope", val: q.energy_terms.compactness },
+        ];
+        const maxAbs = Math.max(2.0, ...terms.map(t => Math.abs(t.val)));
+        physEl.innerHTML = terms.map(t => {
+          const wPct = Math.min(100, Math.round((Math.abs(t.val) / maxAbs) * 100));
+          const cls = t.val < -0.05 ? "good" : (t.val > 0.2 ? "warn" : "");
+          return `<div class="metric-bar-row">
+            <div class="metric-bar-head"><span>${t.name}</span><span class="m-val">${t.val > 0 ? "+" : ""}${t.val.toFixed(2)}</span></div>
+            <div class="metric-bar-track"><div class="metric-bar-fill ${cls}" style="width:${wPct}%"></div></div>
+          </div>`;
+        }).join("");
+      } else {
+        physEl.innerHTML = `
+          <div class="metric-bar-row">
+            <div class="metric-bar-head"><span>Pairwise Contact Energy</span><span class="m-val">${data.energy.interaction.toFixed(2)}</span></div>
+            <div class="metric-bar-track"><div class="metric-bar-fill good" style="width:85%"></div></div>
+          </div>
+          <div class="metric-bar-row">
+            <div class="metric-bar-head"><span>Compactness / Structure</span><span class="m-val">${data.energy.structure.toFixed(2)}</span></div>
+            <div class="metric-bar-track"><div class="metric-bar-fill" style="width:45%"></div></div>
+          </div>
+        `;
+      }
+
+      // 3. Execution Stages Pane
+      const stageEl = document.getElementById("stageList");
+      const stages = activeCand?.stages || data.extra?.stages;
+      if (stages && stages.length) {
+        const totalSt = Math.max(0.001, stages.reduce((a, s) => a + s.time_sec, 0));
+        stageEl.innerHTML = stages.map(st => {
+          const share = Math.max(8, Math.round((st.time_sec / totalSt) * 100));
+          return `<div class="metric-bar-row">
+            <div class="metric-bar-head">
+              <span>${st.name}</span>
+              <span class="m-val">${st.time_sec.toFixed(2)}s · ${st.evals}</span>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill" style="width:${share}%"></div></div>
+          </div>`;
+        }).join("");
+      } else {
+        stageEl.innerHTML = `<div style="font-size:11.5px;color:rgba(255,255,255,0.62);line-height:1.45">
+          ${data.notes || "Single-stage solver execution."}<br/>
+          Explored <strong>${data.states_explored.toLocaleString()}</strong> states (${data.pruning_pct.toFixed(1)}% pruned).
+        </div>`;
+      }
+    }
+
+    async function runFold() {
+      if (state.sequence.length < 3) {
+        if (state.presets.length && !state.sequence) {
+          // Helpful: load first preset if user presses Run on empty stage
+          state.presetIdx = 0;
+          state.sequence = state.presets[0].seq;
+          syncSeq();
+        } else {
+          setUnfoldedCoords();
+          clearResultsUI();
+          renderStage(true);
+          return;
+        }
+      }
+
+      cancelAnimationFrame(state.animRaf);
+      document.getElementById("runLabel").textContent = "...";
+      document.getElementById("resultsCard").style.display = "flex";
+      document.getElementById("rightStack").classList.remove("hidden");
+      updateSidebarOffset();
+      document.getElementById("sbScore").textContent = "—";
+      document.getElementById("sbBadge").textContent = "Folding...";
+      document.getElementById("sbExplain").textContent = "Optimizing 3D torsion & contact landscape...";
+      document.getElementById("targetBarFill").style.width = "12%";
+
+      const res = await fetch("/api/fold", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sequence: state.sequence,
+          dim: state.dim,
+          mode: state.mode,
+          strategy: state.strategy,
+          time_budget: 1.5,
+        }),
+      });
+      const data = await res.json();
+      document.getElementById("runLabel").textContent = "Run";
+      if (data.error) return;
+
+      state.hasResults = true;
+      state.currentResult = data;
+      state.top5 = data.top5 || [{
+        rank: 1,
+        score: data.energy.total,
+        coords: data.best_coords,
+        backbone: data.backbone || null,
+        hbonds: data.hbonds || [],
+        secondary_structure: data.secondary_structure || "",
+        quality: data.quality || null,
+        stages: data.extra?.stages || null,
+        label: data.algorithm,
+        time_sec: data.runtime_sec,
+        peak_memory_kb: data.peak_memory_kb,
+        states_explored: data.states_explored,
+      }];
+      state.selectedRank = 0;
+
+      const top0 = state.top5[0];
+      state.displayCoords = top0.coords;
+      state.currentBackbone = top0.backbone || data.backbone || null;
+      state.currentHBonds = top0.hbonds || data.hbonds || [];
+      state.currentSS = top0.secondary_structure || data.secondary_structure || "";
+      state.currentQuality = top0.quality || data.quality || null;
+
+      syncSeq();
+      renderInspectorPanes(data, top0);
+      renderStage(true);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3D Multi-Ribbon Algorithm Comparison (right on the 3D stage, no modal!)
+    // -----------------------------------------------------------------------
+    document.getElementById("compareBtn").onclick = async () => {
+      if (state.dim !== 3 || !state.sequence || state.sequence.length < 3) return;
+
+      // Toggle OFF if already comparing
+      if (state.compareMode) {
+        state.compareMode = false;
+        document.getElementById("compareBtn").classList.remove("active");
+        renderStage(false);
+        if (state.currentResult) {
+          renderInspectorPanes(state.currentResult, state.top5[state.selectedRank] || state.top5[0]);
+        }
+        return;
+      }
+
+      // If only 1 fold exists (e.g. user ran a single non-Auto solver), fetch diverse top5 folds first!
+      if (state.top5.length < 2) {
+        const cmpBtn = document.getElementById("compareBtn");
+        cmpBtn.textContent = "...";
+        const res = await fetch("/api/fold", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sequence: state.sequence,
+            dim: 3,
+            mode: state.mode,
+            strategy: "auto",
+            all: true,
+            time_budget: 1.4,
+          }),
+        });
+        const data = await res.json();
+        cmpBtn.textContent = "Compare";
+        if (!data.error && data.top5 && data.top5.length > 1) {
+          state.currentResult = data;
+          state.top5 = data.top5;
+        }
+      }
+
+      if (state.top5.length < 2) return;
+
+      // Switch to Ribbon style & Top Folds tab so user sees & toggles ribbons immediately
+      state.viewStyle = "ribbon";
+      document.querySelectorAll("[data-style]").forEach(x => x.classList.toggle("active", x.dataset.style === "ribbon"));
+      updateAtomLegendVisibility();
+      document.querySelectorAll("[data-tab]").forEach(x => x.classList.toggle("active", x.dataset.tab === "folds"));
+      document.getElementById("paneFolds").classList.add("active");
+      document.getElementById("panePhysics").classList.remove("active");
+      document.getElementById("paneStages").classList.remove("active");
+
+      state.compareMode = true;
+      state.compareSelected = new Set(state.top5.slice(0, 3).map((_, i) => i));
+      document.getElementById("compareBtn").classList.add("active");
+      renderStage(true);
+      if (state.currentResult) {
+        renderInspectorPanes(state.currentResult, state.top5[0]);
+      }
+    };
+
+    // -----------------------------------------------------------------------
+    // Event Bindings
+    // -----------------------------------------------------------------------
+    document.querySelectorAll("[data-style]").forEach(b => b.onclick = () => {
+      document.querySelectorAll("[data-style]").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      state.viewStyle = b.dataset.style;
+      if (state.compareMode && state.viewStyle !== "ribbon") {
+        state.compareMode = false;
+        document.getElementById("compareBtn").classList.remove("active");
+        if (state.currentResult) {
+          renderInspectorPanes(state.currentResult, state.top5[state.selectedRank] || state.top5[0]);
+        }
+        renderStage(false);
+      } else {
+        viewer.updateDisplayOptions({ viewStyle: state.viewStyle });
+      }
+      updateAtomLegendVisibility();
+    });
+
+    document.querySelectorAll("[data-color]").forEach(b => b.onclick = () => {
+      document.querySelectorAll("[data-color]").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      state.colorMode = b.dataset.color;
+      viewer.updateDisplayOptions({ colorMode: state.colorMode });
+    });
+
+    document.querySelectorAll("[data-dim]").forEach(b => b.onclick = () => {
+      document.querySelectorAll("[data-dim]").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      state.dim = parseInt(b.dataset.dim, 10);
+      updateDimUI();
+      if (state.sequence && !state.hasResults) {
+        setUnfoldedCoords();
+        renderStage(true);
+      } else {
+        renderStage(false);
+      }
+    });
+
+    document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => {
+      document.querySelectorAll("[data-mode]").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      state.mode = b.dataset.mode;
+    });
+
+    // Inspector Tabs
+    document.querySelectorAll("[data-tab]").forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll("[data-tab]").forEach(x => x.classList.remove("active"));
+        btn.classList.add("active");
+        const target = btn.dataset.tab;
+        document.getElementById("paneFolds").classList.toggle("active", target === "folds");
+        document.getElementById("panePhysics").classList.toggle("active", target === "physics");
+        document.getElementById("paneStages").classList.toggle("active", target === "stages");
+      };
+    });
+
+    // View Presets & Floor Grid
+    document.querySelectorAll("[data-view]").forEach(btn => {
+      btn.onclick = () => viewer.setViewPreset(btn.dataset.view);
+    });
+    document.getElementById("gridToggleBtn").onclick = (e) => {
+      state.showGrid = !state.showGrid;
+      e.currentTarget.classList.toggle("active", state.showGrid);
+      viewer.setShowGrid(state.showGrid);
+    };
+
   </script>
 </body>
 </html>
