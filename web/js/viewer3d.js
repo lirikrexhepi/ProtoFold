@@ -958,6 +958,19 @@ export class ProteinViewer3D {
     }
   }
 
+  /**
+   * Render multiple Kabsch-aligned 3D ribbons simultaneously to compare algorithms directly in 3D.
+   * items: [{ coords, backbone, seq, colorHex, isPrimary }]
+   */
+  setCompareRibbons(items, opts = {}) {
+    const { fit = false } = opts;
+    this.compareItems = items && items.length ? items : null;
+    this.currentData = this.compareItems ? this.compareItems[0] : null;
+    this._rebuildMeshes();
+    if (fit) {
+      this.fitCamera(false);
+    }
+  }
 
   updateDisplayOptions({ viewStyle, colorMode, showHBonds, showDisulfides }) {
     if (viewStyle !== undefined) this.viewStyle = viewStyle;
@@ -973,6 +986,27 @@ export class ProteinViewer3D {
     if (this.currentData) this._rebuildMeshes();
   }
 
+  setHoveredCompareRibbon(rankIdx) {
+    if (this.hoveredCompareIdx === rankIdx) return;
+    this.hoveredCompareIdx = rankIdx;
+    for (const entry of this.compareMeshes) {
+      const mat = entry.mesh.material;
+      if (rankIdx === null) {
+        mat.transparent = !entry.isPrimary;
+        mat.opacity = entry.baseOpacity;
+        mat.depthWrite = entry.isPrimary;
+      } else if (entry.rankIdx === rankIdx) {
+        mat.transparent = false;
+        mat.opacity = 1.0;
+        mat.depthWrite = true;
+      } else {
+        mat.transparent = true;
+        mat.opacity = 0.14;
+        mat.depthWrite = false;
+      }
+      mat.needsUpdate = true;
+    }
+  }
 
   clearProtein() {
     this.currentData = null;
@@ -1004,6 +1038,64 @@ export class ProteinViewer3D {
     this.compareMeshes = [];
     this.hoveredCompareIdx = null;
 
+    // Multi-Algorithm 3D Ribbon Comparison Mode!
+    if (this.compareItems && this.compareItems.length) {
+      const ref = this.compareItems[0];
+      const refCoords = ref.coords;
+      const n = refCoords.length;
+      let cx = 0, cy = 0, cz = 0;
+      for (const p of refCoords) { cx += p[0]; cy += p[1]; cz += p[2]; }
+      cx /= n; cy /= n; cz /= n;
+
+      let maxR = 3.2;
+      for (const item of this.compareItems) {
+        for (const p of item.coords) {
+          const r = Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz);
+          if (r > maxR) maxR = r;
+        }
+      }
+      this.proteinRadius = maxR + 2.4;
+      this._rebuildFloorGrid(this.proteinRadius);
+
+      for (const item of this.compareItems) {
+        if (!item.coords || item.coords.length < 2) continue;
+        // Shift each item by the SHARED reference centroid so Kabsch superposition stays locked!
+        const shiftedCoords = item.coords.map(p => [p[0] - cx, p[1] - cy, p[2] - cz]);
+        const built = buildMolstarCartoonGeometry(
+          shiftedCoords,
+          item.backbone,
+          item.seq,
+          this.colorMode,
+          this.theme,
+          item.isPrimary ? this.hoverResIdx : null,
+          item.colorHex
+        );
+        if (!built) continue;
+        // Restore shared frame offset (buildMolstarCartoonGeometry centers each mesh internally)
+        built.geometry.translate(built.center.x, built.center.y, built.center.z);
+        const baseOpacity = item.isPrimary ? 1.0 : 0.72;
+        const mat = new THREE.MeshPhysicalMaterial({
+          vertexColors: true,
+          roughness: 0.42,
+          metalness: 0.04,
+          clearcoat: 0.14,
+          clearcoatRoughness: 0.45,
+          transparent: !item.isPrimary,
+          opacity: baseOpacity,
+          depthWrite: item.isPrimary,
+        });
+        const mesh = new THREE.Mesh(built.geometry, mat);
+        mesh.userData.compareRankIdx = item.rankIdx;
+        mesh.userData.sampleResIdx = built.sampleResIdx;
+        if (item.isPrimary) {
+          this.cartoonMesh = mesh;
+          this.cartoonSampleResIdx = built.sampleResIdx;
+        }
+        this.compareMeshes.push({ mesh, rankIdx: item.rankIdx, isPrimary: item.isPrimary, baseOpacity });
+        this.proteinGroup.add(mesh);
+      }
+      return;
+    }
 
     const data = this.currentData;
     if (!data || !data.coords || !data.coords.length) return;
